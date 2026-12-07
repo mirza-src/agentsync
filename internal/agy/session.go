@@ -169,16 +169,23 @@ func readSessionWithSummary(agyDir, convID string, sum summaryMeta) (*model.Sess
 		}
 	}
 
-	rows, err := db.Query(`SELECT idx, step_type, step_payload FROM steps WHERE step_type IN (14, 15) ORDER BY idx ASC`)
+	rows, err := db.Query(`SELECT idx, step_type, step_payload FROM steps WHERE step_type IN (14, 15, 132) ORDER BY idx ASC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
+	toolResults := make(map[string]string)
 	for rows.Next() {
 		var idx, stepType int
 		var payload []byte
 		if err := rows.Scan(&idx, &stepType, &payload); err != nil {
+			continue
+		}
+		if stepType == StepTypeToolExecution {
+			if callID, out := decodeToolExecutionResult(payload); callID != "" && out != "" {
+				toolResults[callID] = out
+			}
 			continue
 		}
 		turn, ok := decodeStepPayload(idx, stepType, payload)
@@ -193,9 +200,17 @@ func readSessionWithSummary(agyDir, convID string, sum summaryMeta) (*model.Sess
 				sess.UpdatedAt = turn.Timestamp
 			}
 		}
-		// Coalesce consecutive assistant turns with only tool calls into the following text turn?
-		// Keep each non-empty turn faithful so turn count maps deterministically.
 		sess.Turns = append(sess.Turns, turn)
+	}
+
+	if len(toolResults) > 0 {
+		for i := range sess.Turns {
+			for j := range sess.Turns[i].ToolCalls {
+				if out, ok := toolResults[sess.Turns[i].ToolCalls[j].ID]; ok {
+					sess.Turns[i].ToolCalls[j].Result = out
+				}
+			}
+		}
 	}
 
 	if sum.title != "" {
@@ -317,6 +332,44 @@ func DiscoverProjects(agyDir string) ([]model.ProjectInfo, error) {
 		return out[i].Path < out[j].Path
 	})
 	return out, nil
+}
+
+// IsSynthesizedSession reports whether an Antigravity conversation DB was synthesized
+// purely by agentsync (contains only step_type 14/15 rows and zero gen_metadata rows).
+func IsSynthesizedSession(agyDir, convID string) bool {
+	dbPath := ConversationDBPath(agyDir, convID)
+	if _, err := os.Stat(dbPath); err != nil {
+		return false
+	}
+	db, err := openSQLite(dbPath, true)
+	if err != nil {
+		return false
+	}
+	defer db.Close()
+
+	var totalSteps, otherSteps, genMeta int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM steps`).Scan(&totalSteps); err != nil || totalSteps == 0 {
+		return false
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM steps WHERE step_type NOT IN (14, 15)`).Scan(&otherSteps); err != nil || otherSteps > 0 {
+		return false
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM gen_metadata`).Scan(&genMeta); err == nil && genMeta > 0 {
+		return false
+	}
+	return true
+}
+
+// ReplaceSession rewrites an existing Antigravity conversation DB in place (preserving convID).
+func ReplaceSession(agyDir, workspace, convID, title string, turns []model.Turn) (string, string, error) {
+	if convID != "" {
+		dbPath := ConversationDBPath(agyDir, convID)
+		_ = os.Remove(dbPath)
+		_ = os.Remove(dbPath + "-wal")
+		_ = os.Remove(dbPath + "-shm")
+		_ = os.Remove(filepath.Join(agyDir, "brain", convID, ".system_generated", "logs", "transcript.jsonl"))
+	}
+	return CreateOrAppendSession(agyDir, workspace, convID, title, turns)
 }
 
 // CreateOrAppendSession synthesizes a native Antigravity SQLite conversation (or appends new turns),

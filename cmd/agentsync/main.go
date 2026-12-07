@@ -154,6 +154,8 @@ func cmdSync(cfgPath string, args []string) error {
 	incMemory := fs.Bool("memory", false, "Alias for --memories")
 	project := fs.String("project", "", "Limit sync to a single project directory")
 	overwriteSymlinks := fs.Bool("overwrite-symlinks", false, "Allow copy mode to replace destination symlinks")
+	force := fs.Bool("force", false, "Recompute and replace synthesized target sessions even if already synced")
+	reapply := fs.Bool("reapply", false, "Alias for --force")
 	dryRun := fs.Bool("dry-run", false, "Preview actions without writing changes")
 	verbose := fs.Bool("verbose", false, "Print every synced item")
 	_ = fs.Parse(args)
@@ -221,6 +223,7 @@ func cmdSync(cfgPath string, args []string) error {
 		SessionEngine: sessEngine,
 		ToolMode:      toolMode,
 		ProjectFilter: *project,
+		Force:         *force || *reapply,
 		DryRun:        *dryRun,
 		Log:           logFn,
 	}

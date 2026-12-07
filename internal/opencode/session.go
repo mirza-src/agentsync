@@ -412,6 +412,44 @@ func DiscoverProjects(dataDir string) ([]model.ProjectInfo, error) {
 	return out, nil
 }
 
+// IsSynthesizedSession reports whether an OpenCode v2 session was synthesized purely by
+// agentsync (at least one assistant message with providerID "agentsync" and zero native assistant messages).
+func IsSynthesizedSession(dataDir, sessionID string) bool {
+	dbPath := DBPath(dataDir)
+	if _, err := os.Stat(dbPath); err != nil {
+		return false
+	}
+	db, err := openSQLite(dbPath, true)
+	if err != nil {
+		return false
+	}
+	defer db.Close()
+
+	var synthCount, nativeCount int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM session_message WHERE session_id = ? AND type = 'assistant' AND data LIKE '%"providerID":"agentsync"%'`, sessionID).Scan(&synthCount); err != nil || synthCount == 0 {
+		return false
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM session_message WHERE session_id = ? AND type = 'assistant' AND data NOT LIKE '%"providerID":"agentsync"%'`, sessionID).Scan(&nativeCount); err != nil || nativeCount > 0 {
+		return false
+	}
+	return true
+}
+
+// ReplaceSession rewrites an existing OpenCode v2 session in place (preserving sessionID).
+func ReplaceSession(dataDir, workspace, sessionID, title string, turns []model.Turn) (string, string, error) {
+	if sessionID != "" {
+		dbPath := DBPath(dataDir)
+		if _, err := os.Stat(dbPath); err == nil {
+			if db, oerr := openSQLite(dbPath, false); oerr == nil {
+				_, _ = db.Exec(`DELETE FROM session_message WHERE session_id = ?`, sessionID)
+				_, _ = db.Exec(`DELETE FROM session_v2 WHERE id = ?`, sessionID)
+				_ = db.Close()
+			}
+		}
+	}
+	return CreateOrAppendSession(dataDir, workspace, sessionID, title, turns)
+}
+
 // CreateOrAppendSession inserts a new OpenCode v2 session (or appends new turns) into opencode.db.
 func CreateOrAppendSession(dataDir, workspace, sessionID, title string, turns []model.Turn) (string, string, error) {
 	if workspace == "" {
@@ -510,6 +548,9 @@ func CreateOrAppendSession(dataDir, workspace, sessionID, title string, turns []
 			})
 		} else {
 			var parts []contentPart
+			if thinking := strings.TrimSpace(t.Thinking); thinking != "" {
+				parts = append(parts, contentPart{Type: "reasoning", Text: thinking})
+			}
 			if text != "" {
 				parts = append(parts, contentPart{Type: "text", Text: text})
 			}

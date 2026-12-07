@@ -20,6 +20,7 @@ type Options struct {
 	SessionEngine model.SessionEngine
 	ToolMode      model.ToolMode
 	ProjectFilter string // optional single project override
+	Force         bool   // recompute and replace synthesized target sessions even if already synced
 	DryRun        bool
 	Log           func(format string, args ...any)
 }
@@ -251,12 +252,50 @@ func syncOneSession(cfg config.Config, st *state.Store, src, dst provider.Provid
 		return
 	}
 
+	dstID := link.IDFor(dst.Name())
+	if opts.Force && !useHooks && link.Engine != string(model.EngineHooks) {
+		if !src.IsSynthesizedSession(s.Workspace, s.ID) && dst.IsSynthesizedSession(s.Workspace, dstID) {
+			toolMode := toolModeForWorkspace(cfg, opts, s.Workspace)
+			prepared := prepareTurnsForSync(s.Turns, toolMode)
+			if len(prepared) == 0 {
+				return
+			}
+			opts.logf("[%s->%s native] reapply %s (%d turns) to %s %s", src.Name(), dst.Name(), s.Title, len(prepared), dst.Name(), shortID(dstID))
+			if !opts.DryRun {
+				if cfg.BackupBeforeWrite {
+					_, _ = st.BackupFile(dst.SessionPath(s.Workspace, dstID))
+				}
+				newID, newCursor, _, err := dst.ReplaceSession(s.Workspace, dstID, s.Title, prepared)
+				if err != nil {
+					stats.Errors = append(stats.Errors, fmt.Sprintf("reapply %s %s: %v", dst.Name(), dstID, err))
+					return
+				}
+				if newID == "" {
+					newID = dstID
+				}
+				dstTurns := len(prepared)
+				if updated, rerr := dst.ReadSession(newID); rerr == nil && updated != nil {
+					dstTurns = len(updated.Turns)
+				}
+				link.SetTurnsSyncedFor(src.Name(), len(s.Turns))
+				link.SetTurnsSyncedFor(dst.Name(), dstTurns)
+				link.SetCursorFor(src.Name(), s.LastUUID)
+				if newCursor != "" {
+					link.SetCursorFor(dst.Name(), newCursor)
+				}
+				_ = st.UpsertLink(*link)
+				syncPeerCursors(st, src.Name(), s.ID, len(s.Turns), dst.Name(), newID, dstTurns, newCursor)
+			}
+			stats.RecordUpdated(dst.Name())
+			return
+		}
+	}
+
 	syncedSrcTurns := link.TurnsSyncedFor(src.Name())
 	if len(s.Turns) <= syncedSrcTurns {
 		return
 	}
 	delta := s.Turns[syncedSrcTurns:]
-	dstID := link.IDFor(dst.Name())
 
 	if useHooks || (link.Engine == string(model.EngineHooks) && dst.Name() == model.SourceAgy) {
 		opts.logf("[%s->%s hooks] update handoff %s (+%d turns)", src.Name(), dst.Name(), shortID(s.ID), len(delta))

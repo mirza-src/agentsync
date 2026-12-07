@@ -14,6 +14,7 @@ import (
 const (
 	StepTypeUserInput       = 14
 	StepTypePlannerResponse = 15
+	StepTypeToolExecution   = 132
 	StepStatusDone          = 3
 	StepSourceModel         = 2
 	StepSourceUserExplicit  = 4
@@ -529,6 +530,91 @@ func decodeToolCall(b []byte) (model.ToolCall, bool) {
 		_ = json.Unmarshal([]byte(argsJSON), &args)
 	}
 	return model.NormalizeToolCall(id, name, args)
+}
+
+// decodeToolExecutionResult extracts the tool call ID (field 5.4.1) and output text
+// (field 140.2.1) from a StepTypeToolExecution (132) step payload.
+func decodeToolExecutionResult(payload []byte) (callID, output string) {
+	var metaBytes, execBytes []byte
+	b := payload
+	for len(b) > 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			break
+		}
+		b = b[n:]
+		if typ == protowire.BytesType {
+			v, m := protowire.ConsumeBytes(b)
+			if m < 0 {
+				break
+			}
+			b = b[m:]
+			switch num {
+			case 5:
+				metaBytes = v
+			case 140:
+				execBytes = v
+			}
+		} else {
+			m := protowire.ConsumeFieldValue(num, typ, b)
+			if m < 0 {
+				break
+			}
+			b = b[m:]
+		}
+	}
+
+	// field 5 -> field 4 (tool_call) -> field 1 (call_id)
+	if tcBytes := extractFirstBytesField(metaBytes, 4); len(tcBytes) > 0 {
+		callID = extractFirstStringField(tcBytes, 1)
+	}
+	// field 140 -> field 2 (tool_output) -> field 1 (text)
+	if outBytes := extractFirstBytesField(execBytes, 2); len(outBytes) > 0 {
+		output = cleanAgyToolOutput(extractFirstStringField(outBytes, 1))
+	}
+	return callID, output
+}
+
+func cleanAgyToolOutput(s string) string {
+	s = strings.TrimSpace(s)
+	// Strip Antigravity's leading Created At / Completed At timestamps from tool outputs.
+	for {
+		if strings.HasPrefix(s, "Created At: ") || strings.HasPrefix(s, "Completed At: ") {
+			if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+				s = strings.TrimSpace(s[idx+1:])
+				continue
+			}
+		}
+		break
+	}
+	return s
+}
+
+func extractFirstBytesField(b []byte, target protowire.Number) []byte {
+	for len(b) > 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			break
+		}
+		b = b[n:]
+		if typ == protowire.BytesType {
+			v, m := protowire.ConsumeBytes(b)
+			if m < 0 {
+				break
+			}
+			b = b[m:]
+			if num == target {
+				return v
+			}
+		} else {
+			m := protowire.ConsumeFieldValue(num, typ, b)
+			if m < 0 {
+				break
+			}
+			b = b[m:]
+		}
+	}
+	return nil
 }
 
 func extractFirstStringField(b []byte, target protowire.Number) string {

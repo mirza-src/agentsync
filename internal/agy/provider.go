@@ -261,6 +261,18 @@ func (p *Provider) CreateOrAppendSession(workspace, sessionID, title string, tur
 	return convID, "", dbPath, err
 }
 
+func (p *Provider) ReplaceSession(workspace, sessionID, title string, turns []model.Turn) (string, string, string, error) {
+	convID, dbPath, err := ReplaceSession(p.Dir, workspace, sessionID, title, turns)
+	if err == nil {
+		p.invalidateCache(convID)
+	}
+	return convID, "", dbPath, err
+}
+
+func (p *Provider) IsSynthesizedSession(_, sessionID string) bool {
+	return IsSynthesizedSession(p.Dir, sessionID)
+}
+
 func (p *Provider) MoveSession(sessionID, targetWorkspace string) (string, string, error) {
 	oldWS, err := MoveSession(p.Dir, sessionID, targetWorkspace)
 	if err == nil {

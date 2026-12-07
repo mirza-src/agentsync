@@ -57,6 +57,9 @@ _agentsync_completions() {
         --engine)
             COMPREPLY=( $(compgen -W "native hooks" -- "$cur") )
             return 0 ;;
+        --tools)
+            COMPREPLY=( $(compgen -W "native none" -- "$cur") )
+            return 0 ;;
         --from)
             COMPREPLY=( $(compgen -W "%s" -- "$cur") )
             return 0 ;;
@@ -77,9 +80,9 @@ _agentsync_completions() {
 
     case "$cmd" in
         sync)
-            COMPREPLY=( $(compgen -W "--rule --from --to --bi --bidirectional --sessions --session --skills --skill --memories --memory --mode --engine --project --overwrite-symlinks --dry-run --verbose" -- "$cur") ) ;;
+            COMPREPLY=( $(compgen -W "--rule --from --to --bi --bidirectional --sessions --session --skills --skill --memories --memory --mode --engine --tools --project --overwrite-symlinks --force --reapply --dry-run --verbose" -- "$cur") ) ;;
         daemon|serve)
-            COMPREPLY=( $(compgen -W "--rule --from --to --bi --bidirectional --sessions --session --skills --skill --memories --memory --mode --engine --interval --once" -- "$cur") ) ;;
+            COMPREPLY=( $(compgen -W "--rule --from --to --bi --bidirectional --sessions --session --skills --skill --memories --memory --mode --engine --tools --interval --once" -- "$cur") ) ;;
         projects|pick)
             if [[ "$prev" == "add" || "$prev" == "remove" || "$prev" == "rm" || "$prev" == "rule" ]]; then
                 COMPREPLY=( $(compgen -d -- "$cur") )
@@ -155,8 +158,11 @@ _agentsync() {
                         '(--memories)--memory[Alias for --memories]' \
                         '--mode[Skills/memories sync mode]:mode:(copy symlink)' \
                         '--engine[Session sync engine]:engine:(native hooks)' \
+                        '--tools[Tool call sync mode]:tools:(native none)' \
                         '--project[Limit sync to a single project directory]:dir:_directories' \
                         '--overwrite-symlinks[Allow copy mode to replace destination symlinks]' \
+                        '--force[Recompute and replace synthesized target sessions]' \
+                        '--reapply[Alias for --force]' \
                         '--dry-run[Preview actions without writing changes]' \
                         '--verbose[Print every synced item]'
                     ;;
@@ -175,6 +181,7 @@ _agentsync() {
                         '(--memories)--memory[Alias for --memories]' \
                         '--mode[Skills/memories sync mode]:mode:(copy symlink)' \
                         '--engine[Session sync engine]:engine:(native hooks)' \
+                        '--tools[Tool call sync mode]:tools:(native none)' \
                         '--interval[Periodic reconcile interval]:duration:(10s 30s 60s 5m)' \
                         '--once[Run a single cycle and exit]'
                     ;;
@@ -254,8 +261,11 @@ complete -c agentsync -n "__fish_seen_subcommand_from sync daemon serve" -l memo
 complete -c agentsync -n "__fish_seen_subcommand_from sync daemon serve" -l memory -d "Include memories"
 complete -c agentsync -n "__fish_seen_subcommand_from sync daemon serve" -l mode -r -a "copy symlink" -d "Skills/memories sync mode"
 complete -c agentsync -n "__fish_seen_subcommand_from sync daemon serve" -l engine -r -a "native hooks" -d "Session sync engine"
+complete -c agentsync -n "__fish_seen_subcommand_from sync daemon serve" -l tools -r -a "native none" -d "Tool call sync mode"
 complete -c agentsync -n "__fish_seen_subcommand_from sync" -l project -r -a "(__fish_complete_directories)" -d "Single project directory"
 complete -c agentsync -n "__fish_seen_subcommand_from sync" -l overwrite-symlinks -d "Allow copy mode to replace symlinks"
+complete -c agentsync -n "__fish_seen_subcommand_from sync" -l force -d "Recompute and replace synthesized target sessions"
+complete -c agentsync -n "__fish_seen_subcommand_from sync" -l reapply -d "Alias for --force"
 complete -c agentsync -n "__fish_seen_subcommand_from sync" -l dry-run -d "Preview actions"
 complete -c agentsync -n "__fish_seen_subcommand_from sync" -l verbose -d "Print every synced item"
 complete -c agentsync -n "__fish_seen_subcommand_from daemon serve" -l interval -r -d "Reconcile interval"

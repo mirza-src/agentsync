@@ -26,6 +26,10 @@ func (s stubProvider) ProjectMemoryDir(string) string                     { retu
 func (s stubProvider) ProjectRuleFile(string) string                      { return "" }
 func (s stubProvider) GlobalRuleFile() string                             { return "" }
 func (s stubProvider) WatchDirs() []string                                { return nil }
+func (s stubProvider) ReplaceSession(string, string, string, []model.Turn) (string, string, string, error) {
+	return "", "", "", nil
+}
+func (s stubProvider) IsSynthesizedSession(string, string) bool { return false }
 
 func TestResolveRulesMultiAgent(t *testing.T) {
 	reg := NewRegistry(

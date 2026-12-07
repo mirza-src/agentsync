@@ -67,6 +67,8 @@ var noiseTools = map[string]bool{
 	// OpenCode internal UI/planning tools
 	"todowrite_tool": true,
 	"question":       true,
+	"sendmessage":    true,
+	"listagents":     true,
 }
 
 // IsNoiseTool reports whether a tool is an agent-internal UI/planning helper
@@ -93,11 +95,21 @@ func NormalizeToolCall(id, rawName string, rawArgs map[string]any) (ToolCall, bo
 		if p := firstStr(rawArgs, "file_path", "Path", "path", "AbsolutePath", "filePath"); p != "" {
 			in["path"] = p
 		}
-		if v, ok := firstInt(rawArgs, "offset", "StartLine", "start_line"); ok {
-			in["offset"] = v
+		startLine, hasStart := firstInt(rawArgs, "StartLine", "start_line")
+		endLine, hasEnd := firstInt(rawArgs, "EndLine", "end_line")
+		if offset, ok := firstInt(rawArgs, "offset"); ok && offset > 0 {
+			in["offset"] = offset
+		} else if hasStart && startLine > 0 {
+			in["offset"] = startLine
 		}
-		if v, ok := firstInt(rawArgs, "limit", "EndLine", "end_line"); ok {
-			in["limit"] = v
+		if limit, ok := firstInt(rawArgs, "limit"); ok && limit > 0 {
+			in["limit"] = limit
+		} else if hasEnd && endLine > 0 {
+			if hasStart && startLine > 0 && endLine >= startLine {
+				in["limit"] = endLine - startLine + 1
+			} else {
+				in["limit"] = endLine
+			}
 		}
 
 	case "edit_file", "edit", "replace_file_content", "multi_replace_file_content":

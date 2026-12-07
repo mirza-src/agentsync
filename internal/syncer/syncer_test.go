@@ -639,3 +639,106 @@ func TestToolCallSyncNativeAndProseModes(t *testing.T) {
 		}
 	})
 }
+
+func TestForceReapplyRebuildsSynthesizedOnly(t *testing.T) {
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.ClaudeDir = filepath.Join(tmp, "claude")
+	cfg.AgyDir = filepath.Join(tmp, "agy")
+	cfg.AgyConfigDir = filepath.Join(tmp, "agy-cfg")
+	cfg.OpenCodeDir = filepath.Join(tmp, "opencode")
+	cfg.OpenCodeConfigDir = filepath.Join(tmp, "opencode-cfg")
+	cfg.StateDir = filepath.Join(tmp, "state")
+	cfg.DefaultRules = []string{"* <-> *"}
+	cfg.AllProjects = true
+	cfg.ToolMode = model.ToolModeNative
+
+	// Write a native Claude JSONL directly (model: claude-opus-4-6, thinking, Read tool_use + tool_result, prose reply).
+	cpath := claude.SessionPath(cfg.ClaudeDir, ws, "native-claude-1")
+	if err := os.MkdirAll(filepath.Dir(cpath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nativeJSONL := strings.Join([]string{
+		`{"type":"user","uuid":"u1","sessionId":"native-claude-1","cwd":"` + ws + `","timestamp":"2026-12-07T10:00:00Z","message":{"role":"user","content":"check main.go"}}`,
+		`{"type":"assistant","uuid":"a1","parentUuid":"u1","sessionId":"native-claude-1","cwd":"` + ws + `","timestamp":"2026-12-07T10:00:01Z","message":{"role":"assistant","model":"claude-opus-4-6","content":[{"type":"thinking","thinking":"I should inspect main.go first."},{"type":"tool_use","id":"toolu_native_1","name":"Read","input":{"file_path":"/tmp/main.go"}}]}}`,
+		`{"type":"user","uuid":"u2","parentUuid":"a1","sessionId":"native-claude-1","cwd":"` + ws + `","timestamp":"2026-12-07T10:00:02Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_native_1","content":"package main\nfunc main() {}"}]}}`,
+		`{"type":"assistant","uuid":"a2","parentUuid":"u2","sessionId":"native-claude-1","cwd":"` + ws + `","timestamp":"2026-12-07T10:00:03Z","message":{"role":"assistant","model":"claude-opus-4-6","content":[{"type":"text","text":"main.go is an empty entry point."}]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(cpath, []byte(nativeJSONL), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := provider.DefaultRegistry(cfg)
+	st, err := state.Open(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Initial sync with native tools.
+	if _, err := SyncSessions(cfg, reg, st, Options{}); err != nil {
+		t.Fatal(err)
+	}
+
+	cp, _ := reg.Get(model.SourceClaude)
+	op, _ := reg.Get(model.SourceOpenCode)
+	ap, _ := reg.Get(model.SourceAgy)
+
+	if cp.IsSynthesizedSession(ws, "native-claude-1") {
+		t.Fatal("native Claude session must not be marked synthesized")
+	}
+
+	ocList, _ := op.ListSessions("")
+	if len(ocList) != 1 || len(ocList[0].Turns) != 3 {
+		t.Fatalf("expected 1 opencode session with 3 turns, got %+v", ocList)
+	}
+	ocID := ocList[0].ID
+	if !op.IsSynthesizedSession(ws, ocID) {
+		t.Fatal("opencode copy should be marked synthesized")
+	}
+	if ocList[0].Turns[1].Thinking != "I should inspect main.go first." {
+		t.Fatalf("expected thinking preserved in opencode, got %q", ocList[0].Turns[1].Thinking)
+	}
+	if len(ocList[0].Turns[1].ToolCalls) != 1 || ocList[0].Turns[1].ToolCalls[0].Result != "package main\nfunc main() {}" {
+		t.Fatalf("expected tool_result preserved in opencode, got %+v", ocList[0].Turns[1].ToolCalls)
+	}
+
+	agyList, _ := ap.ListSessions("")
+	if len(agyList) != 1 || !ap.IsSynthesizedSession(ws, agyList[0].ID) {
+		t.Fatalf("expected 1 synthesized agy session, got %+v", agyList)
+	}
+
+	// Reapply with Force + ToolModeNone: OpenCode should rebuild in place (same ID) with 2 prose turns;
+	// native Claude session must remain untouched.
+	statsForceNone, err := SyncSessions(cfg, reg, st, Options{Force: true, ToolMode: model.ToolModeNone})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if statsForceNone.SessionsUpdated[model.SourceOpenCode] != 1 {
+		t.Fatalf("expected opencode session reapplied, got %+v", statsForceNone)
+	}
+	if statsForceNone.SessionsUpdated[model.SourceClaude] != 0 {
+		t.Fatalf("native claude session must not be overwritten by --force, got %+v", statsForceNone)
+	}
+	ocAfterNone, _ := op.ListSessions("")
+	if len(ocAfterNone) != 1 || ocAfterNone[0].ID != ocID || len(ocAfterNone[0].Turns) != 2 {
+		t.Fatalf("expected opencode %s rebuilt with 2 prose turns, got %+v", ocID, ocAfterNone)
+	}
+
+	// Reapply again with Force + ToolModeNative: OpenCode rebuilds back to 3 turns with tool + result!
+	if _, err := SyncSessions(cfg, reg, st, Options{Force: true, ToolMode: model.ToolModeNative}); err != nil {
+		t.Fatal(err)
+	}
+	ocAfterNative, _ := op.ListSessions("")
+	if len(ocAfterNative) != 1 || ocAfterNative[0].ID != ocID || len(ocAfterNative[0].Turns) != 3 {
+		t.Fatalf("expected opencode %s rebuilt with 3 native turns, got %+v", ocID, ocAfterNative)
+	}
+	if len(ocAfterNative[0].Turns[1].ToolCalls) != 1 || ocAfterNative[0].Turns[1].ToolCalls[0].Result != "package main\nfunc main() {}" {
+		t.Fatalf("expected tool_result restored after --force native, got %+v", ocAfterNative[0].Turns[1].ToolCalls)
+	}
+}

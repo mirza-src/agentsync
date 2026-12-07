@@ -43,6 +43,7 @@ type contentBlock struct {
 	Type      string          `json:"type"`
 	ID        string          `json:"id,omitempty"`
 	Text      string          `json:"text,omitempty"`
+	Thinking  string          `json:"thinking,omitempty"`
 	Name      string          `json:"name,omitempty"`
 	Input     json.RawMessage `json:"input,omitempty"`
 	ToolUseID string          `json:"tool_use_id,omitempty"`
@@ -173,6 +174,7 @@ func extractTurn(rec rawRecord, ts time.Time, idx int) (model.Turn, map[string]s
 	}
 
 	var textParts []string
+	var thinkingParts []string
 	var toolCalls []model.ToolCall
 	var toolResults map[string]string
 
@@ -192,6 +194,10 @@ func extractTurn(rec rawRecord, ts time.Time, idx int) (model.Turn, map[string]s
 					s := strings.TrimSpace(b.Text)
 					if s != "" && (role == model.RoleAssistant || !isNoiseUserText(s)) {
 						textParts = append(textParts, s)
+					}
+				case "thinking":
+					if s := strings.TrimSpace(b.Thinking); s != "" {
+						thinkingParts = append(thinkingParts, s)
 					}
 				case "tool_use":
 					var args map[string]any
@@ -223,6 +229,7 @@ func extractTurn(rec rawRecord, ts time.Time, idx int) (model.Turn, map[string]s
 		ID:          rec.UUID,
 		Role:        role,
 		Content:     strings.Join(textParts, "\n\n"),
+		Thinking:    strings.Join(thinkingParts, "\n\n"),
 		ToolCalls:   toolCalls,
 		Timestamp:   ts,
 		SourceIndex: idx,
@@ -452,6 +459,62 @@ func DiscoverProjects(claudeDir string) ([]model.ProjectInfo, error) {
 		return out[i].Path < out[j].Path
 	})
 	return out, nil
+}
+
+// IsSynthesizedSession reports whether a Claude JSONL session was synthesized purely by
+// agentsync (at least one assistant turn and every assistant turn has model "agentsync-imported").
+func IsSynthesizedSession(claudeDir, workspace, sessionID string) bool {
+	path := SessionPath(claudeDir, workspace, sessionID)
+	if _, err := os.Stat(path); err != nil {
+		if s, ferr := FindSession(claudeDir, sessionID); ferr == nil && s != nil && s.FilePath != "" {
+			path = s.FilePath
+		} else {
+			return false
+		}
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+
+	r := bufio.NewReaderSize(f, 256*1024)
+	assistants := 0
+	for {
+		line, rerr := r.ReadBytes('\n')
+		if len(line) > 0 {
+			line = bytes.TrimSpace(line)
+			if len(line) > 0 {
+				var rec struct {
+					Type    string `json:"type"`
+					Message struct {
+						Model string `json:"model"`
+					} `json:"message"`
+				}
+				if json.Unmarshal(line, &rec) == nil && rec.Type == "assistant" {
+					assistants++
+					if rec.Message.Model != "agentsync-imported" {
+						return false
+					}
+				}
+			}
+		}
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+		if rerr != nil {
+			return false
+		}
+	}
+	return assistants > 0
+}
+
+// ReplaceSession rewrites an existing Claude session file in place (preserving sessionID).
+func ReplaceSession(claudeDir, workspace, sessionID, title string, turns []model.Turn) (string, string, error) {
+	if sessionID != "" {
+		_ = os.Remove(SessionPath(claudeDir, workspace, sessionID))
+	}
+	return CreateOrAppendSession(claudeDir, workspace, sessionID, title, turns, "")
 }
 
 // CreateOrAppendSession creates a new Claude session JSONL file or appends turns to an existing one.

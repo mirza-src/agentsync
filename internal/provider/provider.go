@@ -22,6 +22,8 @@ type Provider interface {
 	FindSession(idOrPrefix string) (*model.Session, error)
 	DiscoverProjects() ([]model.ProjectInfo, error)
 	CreateOrAppendSession(workspace, sessionID, title string, turns []model.Turn, cursor string) (newID string, newCursor string, filePath string, err error)
+	ReplaceSession(workspace, sessionID, title string, turns []model.Turn) (newID string, newCursor string, filePath string, err error)
+	IsSynthesizedSession(workspace, sessionID string) bool
 	MoveSession(sessionID, targetWorkspace string) (oldWorkspace string, newPath string, err error)
 	SessionPath(workspace, sessionID string) string
 
