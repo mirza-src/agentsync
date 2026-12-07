@@ -137,7 +137,7 @@ in
         );
       })
 
-      (mkIf cfg.daemon.enable {
+      (mkIf (cfg.daemon.enable && pkgs.stdenv.hostPlatform.isLinux) {
         systemd.user.services.agentsync = {
           Unit = {
             Description = "agentsync bidirectional agent session sync daemon";
@@ -153,6 +153,26 @@ in
             ];
           };
           Install.WantedBy = [ "graphical-session.target" ];
+        };
+      })
+
+      (mkIf (cfg.daemon.enable && pkgs.stdenv.hostPlatform.isDarwin) {
+        launchd.agents.agentsync = {
+          enable = true;
+          config = {
+            ProgramArguments = [
+              exe
+              "daemon"
+            ];
+            RunAtLoad = true;
+            KeepAlive = true;
+            ProcessType = "Background";
+            LowPriorityIO = true;
+            Nice = 10;
+            EnvironmentVariables.PATH = lib.concatStringsSep ":" cfg.daemon.extraPath;
+            StandardOutPath = "${config.home.homeDirectory}/Library/Logs/agentsync.log";
+            StandardErrorPath = "${config.home.homeDirectory}/Library/Logs/agentsync.log";
+          };
         };
       })
     ]
