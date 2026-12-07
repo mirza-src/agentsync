@@ -1,0 +1,95 @@
+# agentsync
+
+Bidirectional CLI and background daemon for synchronizing sessions, skills, and memories across AI coding agents (starting with **Claude Code** and **Antigravity (`agy`)**), built around a pluggable `provider.Provider` interface so additional agents can be integrated cleanly.
+
+## Features
+
+- **Flexible sync directions:** `both` (bidirectional, default), `claude-to-agy`, `agy-to-claude`, or any `<agent>-to-<agent>` pair.
+- **Native session synthesis + hook fallback:**
+  - `native` (default): writes directly to Antigravity's SQLite/protobuf conversation store (`conversations/<id>.db`, `conversation_summaries.db`, FTS index, `annotations/`, `history.jsonl`) and Claude Code's JSONL store (`~/.claude/projects/<encoded>/<id>.jsonl`) with zero token cost and automatic backups.
+  - `hooks` (`--via-hooks`): fallback engine using `~/.gemini/config/hooks.json` (`SessionStart`, `PreInvocation`, `Stop`) for delta injection and shared project memory recall.
+- **Background daemon:** watches all registered provider directories with `fsnotify` (debounced) plus periodic reconciliation; syncs all projects bidirectionally by default or restricts to selected projects.
+- **Hierarchical TUI picker:** browse your filesystem hierarchy with expand/collapse, live `/` filtering, discovered agent session badges, and multi-select checkboxes (`agentsync projects`).
+- **Session relocation (`agentsync move`):** move any Claude, `agy`, or linked session pair to another project directory (rewriting Claude's encoded folder + JSONL `cwd` + `history.jsonl`, and `agy`'s `conversation_summaries.db` + `raw_summary` + FTS + `trajectory_metadata_blob` + `history.jsonl`).
+- **Skills & memories sync:** 3-way hash/mtime copy sync by default (dereferencing read-only Nix store symlinks cleanly) with a `--mode symlink` option.
+- **Self-contained pure-Go binary:** `CGO_ENABLED=0`, zero runtime shell dependencies.
+
+## Usage
+
+```bash
+# Show current config, discovered sessions, hooks, and daemon state
+agentsync status
+
+# List sessions across agents
+agentsync list
+
+# Interactive hierarchical directory picker to choose synced projects (or ALL)
+agentsync projects
+
+# One-shot bidirectional sync (sessions + skills + memories)
+agentsync sync --dry-run
+agentsync sync
+agentsync sync --direction claude-to-agy --mode symlink
+agentsync sync --via-hooks
+
+# Move a session (interactive session + directory picker when args omitted)
+agentsync move
+agentsync move <session-id> --to ~/src/personal/my-project
+
+# Run the background daemon (foreground; ideal for systemd)
+agentsync daemon
+agentsync daemon --direction both --interval 30s
+
+# Install/uninstall Antigravity lifecycle hooks (for --via-hooks and shared MEMORY.md)
+agentsync hooks install
+agentsync hooks status
+```
+
+## Configuration
+
+Stored at `~/.config/agentsync/config.json` (run `agentsync config init` or `agentsync projects` to create):
+
+```json
+{
+  "direction": "both",
+  "allProjects": true,
+  "projects": [],
+  "syncSessions": true,
+  "syncSkills": true,
+  "syncMemories": true,
+  "assetMode": "copy",
+  "sessionEngine": "native",
+  "intervalSeconds": 30,
+  "backupBeforeWrite": true
+}
+```
+
+## Adding Another Agent Provider
+
+Implement `provider.Provider` in `internal/<agent>/provider.go` (session listing/read/write/move, skill/memory/rule paths, and `WatchDirs`) and register it in `internal/provider/default.go`. The sync engine, mover, daemon watcher, and TUI pickers automatically support any registered provider.
+
+## Nix / devenv
+
+```bash
+# Build package
+nix build
+
+# Enter dev shell (flake or devenv)
+nix develop
+devenv shell
+```
+
+Home Manager module (`homeManagerModules.default`):
+
+```nix
+programs.agentsync = {
+  enable = true;
+  daemon.enable = true;
+  settings = {
+    direction = "both";
+    allProjects = true;
+    assetMode = "copy";
+    sessionEngine = "native";
+  };
+};
+```

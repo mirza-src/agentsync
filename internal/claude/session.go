@@ -210,6 +210,7 @@ func extractTurn(rec rawRecord, ts time.Time, idx int) (model.Turn, bool) {
 func isNoiseUserText(s string) bool {
 	return strings.HasPrefix(s, "<local-command-") ||
 		strings.HasPrefix(s, "<command-name>") ||
+		strings.HasPrefix(s, "<command-message>") ||
 		strings.HasPrefix(s, "<system-reminder>")
 }
 
