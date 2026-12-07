@@ -137,6 +137,30 @@ func syncOneSession(cfg config.Config, st *state.Store, src, dst provider.Provid
 
 	useHooks := engine == model.EngineHooks && dst.Name() == model.SourceAgy
 	if link == nil {
+		// Before creating a new session on dst, check if any peer already linked to (src, s.ID)
+		// is already linked to dst (transitive N-agent mesh closure).
+		if peerDstID, peerDstTurns, peerDstCursor, ok := findTransitiveTarget(st, src.Name(), s.ID, dst.Name()); ok {
+			link = &state.SessionLink{
+				LeftProvider:     src.Name(),
+				LeftID:           s.ID,
+				RightProvider:    dst.Name(),
+				RightID:          peerDstID,
+				Workspace:        s.Workspace,
+				Title:            s.Title,
+				LeftTurnsSynced:  len(s.Turns),
+				RightTurnsSynced: peerDstTurns,
+				LeftCursor:       s.LastUUID,
+				RightCursor:      peerDstCursor,
+				Engine:           string(engine),
+				UpdatedAt:        time.Now().Unix(),
+			}
+			if !opts.DryRun {
+				_ = st.UpsertLink(*link)
+			}
+		}
+	}
+
+	if link == nil {
 		if useHooks {
 			opts.logf("[%s->%s hooks] stage handoff %s (%s)", src.Name(), dst.Name(), shortID(s.ID), s.Title)
 			if !opts.DryRun {
@@ -187,6 +211,7 @@ func syncOneSession(cfg config.Config, st *state.Store, src, dst provider.Provid
 				Engine:           string(model.EngineNative),
 				UpdatedAt:        time.Now().Unix(),
 			})
+			closeTransitiveLinks(st, src.Name(), s.ID, dst.Name(), dstID, dstTurns, dstCursor, s.Workspace, s.Title)
 		}
 		stats.RecordCreated(dst.Name())
 		return
@@ -232,6 +257,7 @@ func syncOneSession(cfg config.Config, st *state.Store, src, dst provider.Provid
 			link.SetCursorFor(dst.Name(), newCursor)
 		}
 		_ = st.UpsertLink(*link)
+		syncPeerCursors(st, src.Name(), s.ID, len(s.Turns), dst.Name(), dstID, dstTurns, newCursor)
 	}
 	stats.RecordUpdated(dst.Name())
 }
@@ -277,4 +303,108 @@ func shortID(id string) string {
 		return id[:8]
 	}
 	return id
+}
+
+// findTransitiveTarget checks whether any peer linked to (srcProv, srcID) already has a link to dstProv.
+func findTransitiveTarget(st *state.Store, srcProv model.Source, srcID string, dstProv model.Source) (string, int, string, bool) {
+	if st == nil {
+		return "", 0, "", false
+	}
+	peers, err := st.FindLinksForSession(srcProv, srcID)
+	if err != nil {
+		return "", 0, "", false
+	}
+	for _, pl := range peers {
+		otherProv, otherID := pl.Other(srcProv)
+		if otherProv == "" || otherProv == dstProv {
+			continue
+		}
+		if dl, err := st.GetPairLink(otherProv, otherID, dstProv); err == nil && dl != nil {
+			return dl.IDFor(dstProv), dl.TurnsSyncedFor(dstProv), dl.CursorFor(dstProv), true
+		}
+	}
+	return "", 0, "", false
+}
+
+// closeTransitiveLinks links (dstProv, dstID) with every other peer already linked to (srcProv, srcID)
+// so 3+ agent full-mesh sync never creates duplicate sessions.
+func closeTransitiveLinks(st *state.Store, srcProv model.Source, srcID string, dstProv model.Source, dstID string, dstTurns int, dstCursor, workspace, title string) {
+	if st == nil {
+		return
+	}
+	peers, err := st.FindLinksForSession(srcProv, srcID)
+	if err != nil {
+		return
+	}
+	now := time.Now().Unix()
+	for _, pl := range peers {
+		otherProv, otherID := pl.Other(srcProv)
+		if otherProv == "" || otherProv == dstProv {
+			continue
+		}
+		if existing, _ := st.GetPairLink(otherProv, otherID, dstProv); existing != nil {
+			continue
+		}
+		_ = st.UpsertLink(state.SessionLink{
+			LeftProvider:     otherProv,
+			LeftID:           otherID,
+			RightProvider:    dstProv,
+			RightID:          dstID,
+			Workspace:        workspace,
+			Title:            title,
+			LeftTurnsSynced:  pl.TurnsSyncedFor(otherProv),
+			RightTurnsSynced: dstTurns,
+			LeftCursor:       pl.CursorFor(otherProv),
+			RightCursor:      dstCursor,
+			Engine:           string(model.EngineNative),
+			UpdatedAt:        now,
+		})
+	}
+}
+
+// syncPeerCursors prevents 3+ agent mesh echo: once src has propagated up to srcTurns
+// to both dst and another peer, advance the (dst, peer) link cursors so peer won't
+// re-append the same turns back to dst.
+func syncPeerCursors(st *state.Store, srcProv model.Source, srcID string, srcTurns int, dstProv model.Source, dstID string, dstTurns int, dstCursor string) {
+	if st == nil {
+		return
+	}
+	srcLinks, err := st.FindLinksForSession(srcProv, srcID)
+	if err != nil {
+		return
+	}
+	for _, sl := range srcLinks {
+		peerProv, _ := sl.Other(srcProv)
+		if peerProv == "" || peerProv == dstProv {
+			continue
+		}
+		if sl.TurnsSyncedFor(srcProv) < srcTurns {
+			continue
+		}
+		peerTurns := sl.TurnsSyncedFor(peerProv)
+		peerCursor := sl.CursorFor(peerProv)
+		dl, err := st.GetPairLink(dstProv, dstID, peerProv)
+		if err != nil || dl == nil {
+			continue
+		}
+		changed := false
+		if dl.TurnsSyncedFor(dstProv) < dstTurns {
+			dl.SetTurnsSyncedFor(dstProv, dstTurns)
+			if dstCursor != "" {
+				dl.SetCursorFor(dstProv, dstCursor)
+			}
+			changed = true
+		}
+		if dl.TurnsSyncedFor(peerProv) < peerTurns {
+			dl.SetTurnsSyncedFor(peerProv, peerTurns)
+			if peerCursor != "" {
+				dl.SetCursorFor(peerProv, peerCursor)
+			}
+			changed = true
+		}
+		if changed {
+			dl.UpdatedAt = time.Now().Unix()
+			_ = st.UpsertLink(*dl)
+		}
+	}
 }

@@ -25,6 +25,8 @@ func TestInstallUninstallAndSessionHooks(t *testing.T) {
 	cfg.ClaudeDir = filepath.Join(tmp, "claude")
 	cfg.AgyDir = filepath.Join(tmp, "agy")
 	cfg.AgyConfigDir = filepath.Join(tmp, "agy-cfg")
+	cfg.OpenCodeDir = filepath.Join(tmp, "opencode")
+	cfg.OpenCodeConfigDir = filepath.Join(tmp, "opencode-cfg")
 	cfg.StateDir = filepath.Join(tmp, "state")
 	cfg.SessionEngine = model.EngineHooks
 

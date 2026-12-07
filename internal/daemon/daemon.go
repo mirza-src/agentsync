@@ -182,14 +182,10 @@ func Run(ctx context.Context, cfg config.Config, reg *provider.Registry, st *sta
 		status.LastError = lastErr
 		writeStatus(cfg.StateDir, status)
 
-		totalChanges := combined.SessionsCreatedAgy + combined.SessionsUpdatedAgy +
-			combined.SessionsCreatedClaude + combined.SessionsUpdatedClaude +
-			combined.SkillsSynced + combined.MemoriesSynced
+		totalChanges := combined.TotalSessionChanges() + combined.SkillsSynced + combined.MemoriesSynced
 		if totalChanges > 0 || reason == "startup" || reason == "config-reload" {
-			logf("sync (%s): +agy=%d ~agy=%d +claude=%d ~claude=%d skills=%d memories=%d errs=%d",
-				reason,
-				combined.SessionsCreatedAgy, combined.SessionsUpdatedAgy,
-				combined.SessionsCreatedClaude, combined.SessionsUpdatedClaude,
+			logf("sync (%s): sessions(%s) skills=%d memories=%d errs=%d",
+				reason, combined.FormatSessionCounts(reg.NameStrings()),
 				combined.SkillsSynced, combined.MemoriesSynced, len(combined.Errors))
 		}
 	}

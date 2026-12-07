@@ -239,11 +239,10 @@ func cmdSync(cfgPath string, args []string) error {
 	if *dryRun {
 		prefix = "Dry-run"
 	}
-	fmt.Printf("%s: sessions(+agy:%d ~agy:%d +claude:%d ~claude:%d skipped:%d) skills:%d memories:%d errors:%d\n",
+	fmt.Printf("%s: sessions(%s) skills:%d memories:%d errors:%d\n",
 		prefix,
-		stats.SessionsCreatedAgy, stats.SessionsUpdatedAgy,
-		stats.SessionsCreatedClaude, stats.SessionsUpdatedClaude,
-		stats.SessionsSkipped, stats.SkillsSynced, stats.MemoriesSynced, len(stats.Errors))
+		stats.FormatSessionCounts(reg.NameStrings()),
+		stats.SkillsSynced, stats.MemoriesSynced, len(stats.Errors))
 	for _, e := range stats.Errors {
 		fmt.Fprintf(os.Stderr, "  warn: %s\n", e)
 	}

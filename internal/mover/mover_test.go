@@ -23,6 +23,8 @@ func TestMoveLinkedPair(t *testing.T) {
 	cfg.ClaudeDir = filepath.Join(tmp, "claude")
 	cfg.AgyDir = filepath.Join(tmp, "agy")
 	cfg.AgyConfigDir = filepath.Join(tmp, "agy-cfg")
+	cfg.OpenCodeDir = filepath.Join(tmp, "opencode")
+	cfg.OpenCodeConfigDir = filepath.Join(tmp, "opencode-cfg")
 	cfg.StateDir = filepath.Join(tmp, "state")
 
 	reg := provider.DefaultRegistry(cfg)
@@ -45,16 +47,16 @@ func TestMoveLinkedPair(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sync: %v", err)
 	}
-	if stats.SessionsCreatedAgy != 1 {
-		t.Fatalf("expected 1 agy session created, got %+v", stats)
+	if stats.SessionsCreatedAgy != 1 || stats.SessionsCreated[model.SourceOpenCode] != 1 {
+		t.Fatalf("expected 1 agy and 1 opencode session created, got %+v", stats)
 	}
 
 	res, err := Move(cfg, reg, st, Request{SessionID: "claude-123", TargetDir: ws2, Source: "auto"})
 	if err != nil {
 		t.Fatalf("move: %v", err)
 	}
-	if len(res.Moved) != 2 {
-		t.Fatalf("expected 2 moved items, got %+v", res.Moved)
+	if len(res.Moved) != 3 {
+		t.Fatalf("expected all 3 linked providers moved transitively, got %+v", res.Moved)
 	}
 
 	cs, err := claude.FindSession(cfg.ClaudeDir, "claude-123")
