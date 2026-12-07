@@ -1,0 +1,78 @@
+package provider
+
+import (
+	"testing"
+
+	"github.com/mirza-src/agentsync/internal/model"
+)
+
+type stubProvider struct{ name model.Source }
+
+func (s stubProvider) Name() model.Source                                     { return s.name }
+func (s stubProvider) DisplayName() string                                    { return string(s.name) }
+func (s stubProvider) RootDir() string                                        { return "" }
+func (s stubProvider) ListSessions(string) ([]model.Session, error)           { return nil, nil }
+func (s stubProvider) ReadSession(string) (*model.Session, error)             { return nil, nil }
+func (s stubProvider) FindSession(string) (*model.Session, error)             { return nil, nil }
+func (s stubProvider) DiscoverProjects() ([]model.ProjectInfo, error)         { return nil, nil }
+func (s stubProvider) CreateOrAppendSession(string, string, string, []model.Turn, string) (string, string, string, error) {
+	return "", "", "", nil
+}
+func (s stubProvider) MoveSession(string, string) (string, string, error) { return "", "", nil }
+func (s stubProvider) SessionPath(string, string) string                  { return "" }
+func (s stubProvider) GlobalSkillsDir() string                            { return "" }
+func (s stubProvider) ProjectSkillsDir(string) string                     { return "" }
+func (s stubProvider) ProjectMemoryDir(string) string                     { return "" }
+func (s stubProvider) ProjectRuleFile(string) string                      { return "" }
+func (s stubProvider) GlobalRuleFile() string                             { return "" }
+func (s stubProvider) WatchDirs() []string                                { return nil }
+
+func TestResolveRulesMultiAgent(t *testing.T) {
+	reg := NewRegistry(
+		stubProvider{name: "claude"},
+		stubProvider{name: "agy"},
+		stubProvider{name: "opencode"},
+	)
+
+	// Fan-in: * -> agy (claude->agy and opencode->agy, never agy->*)
+	pairs, err := reg.ResolveRules([]string{"* -> agy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pairs) != 2 {
+		t.Fatalf("expected 2 pairs for '* -> agy' with 3 agents, got %d", len(pairs))
+	}
+	if !reg.AllowsDirection([]string{"* -> agy"}, "claude", "agy") ||
+		!reg.AllowsDirection([]string{"* -> agy"}, "opencode", "agy") ||
+		reg.AllowsDirection([]string{"* -> agy"}, "agy", "claude") {
+		t.Fatalf("unexpected direction resolution for '* -> agy'")
+	}
+
+	// Composite rules: claude <-> agy plus opencode -> agy
+	comp := []string{"claude <-> agy", "opencode -> agy"}
+	pairs, err = reg.ResolveRules(comp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pairs) != 3 {
+		t.Fatalf("expected 3 pairs for composite rule, got %d", len(pairs))
+	}
+
+	// Full mesh: * <-> * (3 * 2 = 6 pairs)
+	pairs, err = reg.ResolveRules([]string{"* <-> *"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pairs) != 6 {
+		t.Fatalf("expected 6 pairs for '* <-> *' with 3 agents, got %d", len(pairs))
+	}
+
+	// Disabled: none
+	pairs, err = reg.ResolveRules([]string{"none"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pairs) != 0 {
+		t.Fatalf("expected 0 pairs for 'none', got %d", len(pairs))
+	}
+}

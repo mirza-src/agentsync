@@ -134,41 +134,11 @@ func (r *Registry) DiscoverAllProjects() ([]model.ProjectInfo, error) {
 	return out, nil
 }
 
-// ResolveSyncPairs resolves a direction string into ordered (source, destination) provider pairs.
-// Supports "both" (all registered pairs bidirectionally), or "<src>-to-<dst>" (e.g. "claude-to-agy").
+// ResolveSyncPairs resolves a direction/rule string into ordered (source, destination) provider pairs.
+// Accepts legacy forms ("both", "claude-to-agy") and arrow rules ("* -> agy", "claude <-> agy", "none").
 func (r *Registry) ResolveSyncPairs(direction string) ([][2]Provider, error) {
-	d := strings.ToLower(strings.TrimSpace(direction))
-	if d == "" || d == "both" || d == "bi" || d == "bidirectional" {
-		all := r.All()
-		var pairs [][2]Provider
-		for i := 0; i < len(all); i++ {
-			for j := i + 1; j < len(all); j++ {
-				pairs = append(pairs, [2]Provider{all[i], all[j]})
-				pairs = append(pairs, [2]Provider{all[j], all[i]})
-			}
-		}
-		return pairs, nil
+	if strings.TrimSpace(direction) == "" {
+		return r.ResolveRules([]string{"* <-> *"})
 	}
-	switch d {
-	case "c2a":
-		d = "claude-to-agy"
-	case "a2c":
-		d = "agy-to-claude"
-	}
-	parts := strings.Split(d, "-to-")
-	if len(parts) != 2 {
-		return nil, fmt.Errorf("invalid direction %q (use both or <agent>-to-<agent>, e.g. claude-to-agy)", direction)
-	}
-	src, err := r.MustGet(model.Source(parts[0]))
-	if err != nil {
-		return nil, err
-	}
-	dst, err := r.MustGet(model.Source(parts[1]))
-	if err != nil {
-		return nil, err
-	}
-	if src.Name() == dst.Name() {
-		return nil, fmt.Errorf("source and destination provider cannot be identical (%s)", src.Name())
-	}
-	return [][2]Provider{{src, dst}}, nil
+	return r.ResolveRules([]string{direction})
 }
