@@ -11,6 +11,16 @@ import (
 	"github.com/mirza-src/agentsync/internal/model"
 )
 
+// ProviderConfig defines a named agent instance in config.json (for example,
+// separate claude-work and claude-personal instances pointing to different CLAUDE_CONFIG_DIRs).
+type ProviderConfig struct {
+	Name      string `json:"name"`                // unique instance name used in rules (e.g. "claude-work")
+	Type      string `json:"type"`                // harness type: "claude", "agy", or "opencode"
+	Dir       string `json:"dir"`                 // primary data directory
+	ConfigDir string `json:"configDir,omitempty"` // secondary config directory (for agy / opencode)
+	Enabled   *bool  `json:"enabled,omitempty"`   // defaults to true when omitted
+}
+
 // ProjectRule configures syncing for a specific directory (and all subdirectories beneath it,
 // resolved by longest matching prefix). UnmarshalJSON accepts either a plain path string
 // ("/home/user/proj") or an object with per-project overrides.
@@ -46,6 +56,7 @@ type Config struct {
 	OpenCodeDir       string              `json:"openCodeDir,omitempty"`
 	OpenCodeConfigDir string              `json:"openCodeConfigDir,omitempty"`
 	StateDir          string              `json:"stateDir,omitempty"`
+	Providers         []ProviderConfig    `json:"providers,omitempty"` // optional custom/multi-instance providers; defaults to claude, agy, opencode
 	DefaultRules      []string            `json:"defaultRules,omitempty"` // default sync rules, e.g. ["* <-> *"] or ["* -> agy"]
 	GlobalRules       []string            `json:"globalRules,omitempty"`  // optional override for global skills/rules (defaults to defaultRules)
 	AllProjects       bool                `json:"allProjects"`
@@ -147,6 +158,12 @@ func (c *Config) Normalize() {
 	c.OpenCodeDir = expandHome(c.OpenCodeDir)
 	c.OpenCodeConfigDir = expandHome(c.OpenCodeConfigDir)
 	c.StateDir = expandHome(c.StateDir)
+	for i := range c.Providers {
+		c.Providers[i].Name = strings.ToLower(strings.TrimSpace(c.Providers[i].Name))
+		c.Providers[i].Type = strings.ToLower(strings.TrimSpace(c.Providers[i].Type))
+		c.Providers[i].Dir = expandHome(strings.TrimSpace(c.Providers[i].Dir))
+		c.Providers[i].ConfigDir = expandHome(strings.TrimSpace(c.Providers[i].ConfigDir))
+	}
 
 	c.DefaultRules = cleanRuleSlice(c.DefaultRules)
 	if len(c.DefaultRules) == 0 {

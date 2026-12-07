@@ -11,6 +11,7 @@ import (
 	"github.com/mirza-src/agentsync/internal/claude"
 	"github.com/mirza-src/agentsync/internal/config"
 	"github.com/mirza-src/agentsync/internal/model"
+	"github.com/mirza-src/agentsync/internal/opencode"
 	"github.com/mirza-src/agentsync/internal/provider"
 	"github.com/mirza-src/agentsync/internal/state"
 )
@@ -191,5 +192,114 @@ func TestDaemonHotReloadsConfig(t *testing.T) {
 	}
 	if !synced {
 		t.Fatalf("daemon did not hot-reload updated config.json and sync session")
+	}
+}
+
+func TestDaemonThreeProvidersWithNegationRules(t *testing.T) {
+	tmp := t.TempDir()
+	gsRoot := filepath.Join(tmp, "src", "giantswarm")
+	gsRepo := filepath.Join(gsRoot, "rbac-operator")
+	personalRepo := filepath.Join(tmp, "src", "personal", "notes")
+	_ = os.MkdirAll(gsRepo, 0o755)
+	_ = os.MkdirAll(personalRepo, 0o755)
+
+	cfg := config.Default()
+	cfg.ClaudeDir = filepath.Join(tmp, "claude")
+	cfg.AgyDir = filepath.Join(tmp, "agy")
+	cfg.AgyConfigDir = filepath.Join(tmp, "agy-cfg")
+	cfg.OpenCodeDir = filepath.Join(tmp, "opencode")
+	cfg.OpenCodeConfigDir = filepath.Join(tmp, "opencode-cfg")
+	cfg.StateDir = filepath.Join(tmp, "state")
+	// User's exact rule: work Claude only receives giantswarm; outside giantswarm everyone syncs to ~claude.
+	cfg.DefaultRules = []string{"* -> ~claude"}
+	cfg.AllProjects = true
+	cfg.Projects = []config.ProjectRule{
+		{Path: gsRoot, Rules: []string{"* <-> *"}},
+	}
+	cfg.IntervalSeconds = 60
+
+	_ = os.MkdirAll(filepath.Join(cfg.ClaudeDir, "projects"), 0o755)
+	_ = os.MkdirAll(filepath.Join(cfg.AgyDir, "conversations"), 0o755)
+	_ = os.MkdirAll(cfg.OpenCodeDir, 0o755)
+
+	cfgPath := filepath.Join(tmp, "cfg", "config.json")
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := provider.DefaultRegistry(cfg)
+	st, err := state.Open(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, cfg, reg, st, RunOptions{
+			ConfigPath:   cfgPath,
+			SyncSessions: true,
+			SyncSkills:   false,
+			SyncMemories: false,
+			Log:          func(string, ...any) {},
+		})
+	}()
+
+	time.Sleep(250 * time.Millisecond)
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// 1. Personal agy session -> should reach OpenCode, MUST NOT reach Claude.
+	if _, _, err := agy.CreateOrAppendSession(cfg.AgyDir, personalRepo, "", "Personal Agy", []model.Turn{
+		{Role: model.RoleUser, Content: "personal agy note", Timestamp: now},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Personal Claude session -> should export to BOTH agy and OpenCode.
+	if _, _, err := claude.CreateOrAppendSession(cfg.ClaudeDir, personalRepo, "c-pers-1", "Personal Claude", []model.Turn{
+		{Role: model.RoleUser, Content: "old personal claude thread", Timestamp: now},
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Giant Swarm OpenCode session -> should sync bidirectionally to BOTH Claude and agy.
+	if _, _, err := opencode.CreateOrAppendSession(cfg.OpenCodeDir, gsRepo, "", "GS RBAC", []model.Turn{
+		{Role: model.RoleUser, Content: "check rbac operator PR", Timestamp: now},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(6 * time.Second)
+	okAll := false
+	for time.Now().Before(deadline) {
+		pClaude, _ := claude.ListSessions(cfg.ClaudeDir, personalRepo)
+		pAgy, _ := agy.ListSessions(cfg.AgyDir, personalRepo)
+		pOC, _ := opencode.ListSessions(cfg.OpenCodeDir, personalRepo)
+		gClaude, _ := claude.ListSessions(cfg.ClaudeDir, gsRepo)
+		gAgy, _ := agy.ListSessions(cfg.AgyDir, gsRepo)
+		gOC, _ := opencode.ListSessions(cfg.OpenCodeDir, gsRepo)
+		if len(pClaude) == 1 && len(pAgy) == 2 && len(pOC) == 2 &&
+			len(gClaude) == 1 && len(gAgy) == 1 && len(gOC) == 1 {
+			okAll = true
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("daemon error: %v", err)
+	}
+	if !okAll {
+		pClaude, _ := claude.ListSessions(cfg.ClaudeDir, personalRepo)
+		pAgy, _ := agy.ListSessions(cfg.AgyDir, personalRepo)
+		pOC, _ := opencode.ListSessions(cfg.OpenCodeDir, personalRepo)
+		gClaude, _ := claude.ListSessions(cfg.ClaudeDir, gsRepo)
+		gAgy, _ := agy.ListSessions(cfg.AgyDir, gsRepo)
+		gOC, _ := opencode.ListSessions(cfg.OpenCodeDir, gsRepo)
+		t.Fatalf("unexpected 3-provider counts: personal(claude=%d agy=%d oc=%d) giantswarm(claude=%d agy=%d oc=%d)",
+			len(pClaude), len(pAgy), len(pOC), len(gClaude), len(gAgy), len(gOC))
 	}
 }

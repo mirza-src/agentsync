@@ -11,29 +11,62 @@ import (
 type Provider struct {
 	Dir       string // ~/.gemini/antigravity-cli
 	ConfigDir string // ~/.gemini/config
+	Alias     model.Source
 }
 
 func NewProvider(agyDir, agyConfigDir string) *Provider {
 	return &Provider{
 		Dir:       agyDir,
 		ConfigDir: agyConfigDir,
+		Alias:     model.SourceAgy,
 	}
 }
 
-func (p *Provider) Name() model.Source  { return model.SourceAgy }
-func (p *Provider) DisplayName() string { return "Antigravity (agy)" }
-func (p *Provider) RootDir() string     { return p.Dir }
+func NewNamedProvider(name model.Source, agyDir, agyConfigDir string) *Provider {
+	if name == "" {
+		name = model.SourceAgy
+	}
+	return &Provider{Dir: agyDir, ConfigDir: agyConfigDir, Alias: name}
+}
+
+func (p *Provider) Name() model.Source {
+	if p.Alias != "" {
+		return p.Alias
+	}
+	return model.SourceAgy
+}
+
+func (p *Provider) DisplayName() string {
+	if p.Name() == model.SourceAgy {
+		return "Antigravity (agy)"
+	}
+	return "Antigravity (" + string(p.Name()) + ")"
+}
+
+func (p *Provider) RootDir() string { return p.Dir }
 
 func (p *Provider) ListSessions(workspaceFilter string) ([]model.Session, error) {
-	return ListSessions(p.Dir, workspaceFilter)
+	sessions, err := ListSessions(p.Dir, workspaceFilter)
+	for i := range sessions {
+		sessions[i].Source = p.Name()
+	}
+	return sessions, err
 }
 
 func (p *Provider) ReadSession(id string) (*model.Session, error) {
-	return ReadSession(p.Dir, id)
+	s, err := ReadSession(p.Dir, id)
+	if s != nil {
+		s.Source = p.Name()
+	}
+	return s, err
 }
 
 func (p *Provider) FindSession(idOrPrefix string) (*model.Session, error) {
-	return FindSession(p.Dir, idOrPrefix)
+	s, err := FindSession(p.Dir, idOrPrefix)
+	if s != nil {
+		s.Source = p.Name()
+	}
+	return s, err
 }
 
 func (p *Provider) DiscoverProjects() ([]model.ProjectInfo, error) {
@@ -42,10 +75,7 @@ func (p *Provider) DiscoverProjects() ([]model.ProjectInfo, error) {
 		return nil, err
 	}
 	for i := range projs {
-		if projs[i].Counts == nil {
-			projs[i].Counts = map[model.Source]int{}
-		}
-		projs[i].Counts[model.SourceAgy] = projs[i].AgyCount
+		projs[i].Counts = map[model.Source]int{p.Name(): projs[i].AgyCount}
 	}
 	return projs, nil
 }

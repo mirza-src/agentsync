@@ -330,3 +330,63 @@ func TestThreeAgentMeshSyncNoDuplicates(t *testing.T) {
 		t.Fatalf("expected 1 session per provider, got claude=%d agy=%d opencode=%d", len(cs), len(as), len(osess))
 	}
 }
+
+func TestNamedMultiInstanceClaudeProviders(t *testing.T) {
+	tmp := t.TempDir()
+	gsRepo := filepath.Join(tmp, "src", "giantswarm", "cluster")
+	personalRepo := filepath.Join(tmp, "src", "personal", "blog")
+	_ = os.MkdirAll(gsRepo, 0o755)
+	_ = os.MkdirAll(personalRepo, 0o755)
+
+	workClaudeDir := filepath.Join(tmp, "claude-work")
+	personalClaudeDir := filepath.Join(tmp, "claude-personal")
+
+	cfg := config.Default()
+	cfg.StateDir = filepath.Join(tmp, "state")
+	cfg.Providers = []config.ProviderConfig{
+		{Name: "claude-work", Type: "claude", Dir: workClaudeDir},
+		{Name: "claude-personal", Type: "claude", Dir: personalClaudeDir},
+		{Name: "agy", Type: "agy", Dir: filepath.Join(tmp, "agy"), ConfigDir: filepath.Join(tmp, "agy-cfg")},
+		{Name: "opencode", Type: "opencode", Dir: filepath.Join(tmp, "opencode"), ConfigDir: filepath.Join(tmp, "opencode-cfg")},
+	}
+	// Personal projects: exclude claude-work completely; claude-personal, agy, opencode sync bidirectionally.
+	cfg.DefaultRules = []string{"~claude-work <-> ~claude-work"}
+	cfg.AllProjects = true
+	// Giant Swarm projects: claude-work, agy, opencode sync bidirectionally (exclude claude-personal).
+	cfg.Projects = []config.ProjectRule{
+		{Path: filepath.Join(tmp, "src", "giantswarm"), Rules: []string{"~claude-personal <-> ~claude-personal"}},
+	}
+
+	reg := provider.DefaultRegistry(cfg)
+	st, err := state.Open(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	// Create a personal agy session and a giantswarm agy session.
+	if _, _, err := agy.CreateOrAppendSession(cfg.Providers[2].Dir, personalRepo, "", "Personal Post", []model.Turn{
+		{Role: model.RoleUser, Content: "personal blog draft", Timestamp: now},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := agy.CreateOrAppendSession(cfg.Providers[2].Dir, gsRepo, "", "GS Cluster", []model.Turn{
+		{Role: model.RoleUser, Content: "giantswarm cluster fix", Timestamp: now},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := SyncSessions(cfg, reg, st, Options{}); err != nil {
+		t.Fatal(err)
+	}
+
+	workSessions, _ := claude.ListSessions(workClaudeDir, "")
+	personalSessions, _ := claude.ListSessions(personalClaudeDir, "")
+	if len(workSessions) != 1 || workSessions[0].Workspace != gsRepo {
+		t.Fatalf("claude-work should ONLY have giantswarm session, got %+v", workSessions)
+	}
+	if len(personalSessions) != 1 || personalSessions[0].Workspace != personalRepo {
+		t.Fatalf("claude-personal should ONLY have personal session, got %+v", personalSessions)
+	}
+}

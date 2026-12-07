@@ -58,22 +58,22 @@ Stored at `~/.config/agentsync/config.json` (run `agentsync config init` or `age
 
 Sync topology uses arrow rules that scale to any number of registered agents:
 
-- `* <-> *` — every registered agent syncs bidirectionally with every other agent
+- `* <-> *` (`all`) — every registered agent syncs bidirectionally with every other agent
 - `* -> agy` — all other agents sync one-way into `agy`
+- `* -> ~claude` (or `* -> !claude`) — negation: every agent syncs to every agent *except* `claude` (Claude exports out, all other agents sync bidirectionally, nothing writes back into Claude)
 - `claude <-> agy` — bidirectional between Claude Code and `agy`
-- `claude <-> agy, opencode -> agy` — combine multiple rules
 - `none` — disable sync for a directory (e.g. exclude a subdirectory under a synced parent)
 
-Per-project rules match by **longest directory prefix** (so a rule on `~/src/giantswarm` automatically applies to every repo underneath it):
+Per-project rules match by **longest directory prefix** (so a rule on `~/src/giantswarm` automatically applies to every repo underneath it). You can also declare multiple named instances of any provider type (e.g. separate work and personal `CLAUDE_CONFIG_DIR` folders) via `providers`:
 
 ```json
 {
-  "defaultRules": ["* -> agy"],
+  "defaultRules": ["* -> ~claude"],
   "allProjects": true,
   "projects": [
     {
       "path": "/home/mirza/src/giantswarm",
-      "rules": ["claude <-> agy"]
+      "rules": ["* <-> *"]
     }
   ],
   "syncSessions": true,
@@ -85,6 +85,17 @@ Per-project rules match by **longest directory prefix** (so a rule on `~/src/gia
   "backupBeforeWrite": true,
   "preserveSymlinks": true
 }
+```
+
+Example with two separate Claude config directories (`providers` is optional—omitting it registers `claude`, `agy`, and `opencode` with default paths):
+
+```json
+"providers": [
+  { "name": "claude-work",     "type": "claude",   "dir": "~/.claude-work" },
+  { "name": "claude-personal", "type": "claude",   "dir": "~/.claude-personal" },
+  { "name": "agy",             "type": "agy",      "dir": "~/.gemini/antigravity-cli", "configDir": "~/.gemini/config" },
+  { "name": "opencode",        "type": "opencode", "dir": "~/.local/share/opencode",   "configDir": "~/.config/opencode" }
+]
 ```
 
 You can also manage rules via CLI or interactively (`r` / `R` in `agentsync projects`):
