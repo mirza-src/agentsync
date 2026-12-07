@@ -23,11 +23,18 @@
           subPackages = [ "cmd/agentsync" ];
           vendorHash = "sha256-+J+2edwWrxu+dfs0+GkZW8QBgxPoWtEg2Vo3W4KQwm4=";
           env.CGO_ENABLED = 0;
+          nativeBuildInputs = [ pkgs.installShellFiles ];
           ldflags = [
             "-s"
             "-w"
             "-X main.version=${self.shortRev or "dev"}"
           ];
+          postInstall = nixpkgs.lib.optionalString (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) ''
+            installShellCompletion --cmd agentsync \
+              --bash <($out/bin/agentsync completion bash) \
+              --zsh <($out/bin/agentsync completion zsh) \
+              --fish <($out/bin/agentsync completion fish)
+          '';
           meta.mainProgram = "agentsync";
         };
         default = agentsync;
