@@ -154,11 +154,15 @@ func ReadSession(dataDir, sessionID string) (*model.Session, error) {
 		return nil, err
 	}
 
+	return readSessionFromDB(db, dbPath, sessionID, directory, title.String, createdMs, updatedMs)
+}
+
+func readSessionFromDB(db *sql.DB, dbPath, sessionID, directory, rawTitle string, createdMs, updatedMs int64) (*model.Session, error) {
 	sess := &model.Session{
 		Source:    model.SourceOpenCode,
 		ID:        sessionID,
 		Workspace: filepath.Clean(directory),
-		Title:     strings.TrimSpace(title.String),
+		Title:     strings.TrimSpace(rawTitle),
 		CreatedAt: time.UnixMilli(createdMs).UTC(),
 		UpdatedAt: time.UnixMilli(updatedMs).UTC(),
 		FilePath:  dbPath,
@@ -281,30 +285,39 @@ func ListSessions(dataDir, workspaceFilter string) ([]model.Session, error) {
 		return nil, nil
 	}
 
-	rows, err := db.Query(`SELECT id, directory FROM session_v2 WHERE parent_id IS NULL AND time_archived IS NULL ORDER BY time_updated DESC`)
+	rows, err := db.Query(`SELECT id, directory, title, time_created, time_updated FROM session_v2 WHERE parent_id IS NULL AND time_archived IS NULL ORDER BY time_updated DESC`)
 	if err != nil {
 		return nil, err
 	}
-	var ids []string
+	type sessMeta struct {
+		id        string
+		dir       string
+		title     string
+		createdMs int64
+		updatedMs int64
+	}
+	var metas []sessMeta
 	cleanFilter := ""
 	if workspaceFilter != "" {
 		cleanFilter = filepath.Clean(workspaceFilter)
 	}
 	for rows.Next() {
-		var id, dir string
-		if err := rows.Scan(&id, &dir); err != nil {
+		var m sessMeta
+		var title sql.NullString
+		if err := rows.Scan(&m.id, &m.dir, &title, &m.createdMs, &m.updatedMs); err != nil {
 			continue
 		}
-		if cleanFilter != "" && filepath.Clean(dir) != cleanFilter {
+		if cleanFilter != "" && filepath.Clean(m.dir) != cleanFilter {
 			continue
 		}
-		ids = append(ids, id)
+		m.title = title.String
+		metas = append(metas, m)
 	}
 	rows.Close()
 
 	var out []model.Session
-	for _, id := range ids {
-		s, err := ReadSession(dataDir, id)
+	for _, m := range metas {
+		s, err := readSessionFromDB(db, dbPath, m.id, m.dir, m.title, m.createdMs, m.updatedMs)
 		if err != nil || len(s.Turns) == 0 {
 			continue
 		}

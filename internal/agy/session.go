@@ -131,8 +131,18 @@ func openSQLite(path string, readonly bool) (*sql.DB, error) {
 	return sql.Open("sqlite", dsn)
 }
 
+type summaryMeta struct {
+	title     string
+	workspace string
+}
+
 // ReadSession reads an Antigravity conversation from its native SQLite DB (and summaries/annotations).
 func ReadSession(agyDir, convID string) (*model.Session, error) {
+	title, ws := readSummaryMeta(agyDir, convID)
+	return readSessionWithSummary(agyDir, convID, summaryMeta{title: title, workspace: ws})
+}
+
+func readSessionWithSummary(agyDir, convID string, sum summaryMeta) (*model.Session, error) {
 	dbPath := ConversationDBPath(agyDir, convID)
 	info, err := os.Stat(dbPath)
 	if err != nil {
@@ -188,13 +198,11 @@ func ReadSession(agyDir, convID string) (*model.Session, error) {
 		sess.Turns = append(sess.Turns, turn)
 	}
 
-	if title, ws := readSummaryMeta(agyDir, convID); title != "" || ws != "" {
-		if title != "" {
-			sess.Title = title
-		}
-		if sess.Workspace == "" && ws != "" {
-			sess.Workspace = ws
-		}
+	if sum.title != "" {
+		sess.Title = sum.title
+	}
+	if sess.Workspace == "" && sum.workspace != "" {
+		sess.Workspace = sum.workspace
 	}
 	if sess.Title == "" {
 		if ann := readAnnotationTitle(agyDir, convID); ann != "" {
@@ -229,13 +237,14 @@ func ListSessions(agyDir, workspaceFilter string) ([]model.Session, error) {
 		return nil, err
 	}
 
+	summaries := loadSummariesMap(agyDir)
 	var out []model.Session
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".db") || strings.Contains(e.Name(), ".sync-conflict-") {
 			continue
 		}
 		convID := strings.TrimSuffix(e.Name(), ".db")
-		sess, err := ReadSession(agyDir, convID)
+		sess, err := readSessionWithSummary(agyDir, convID, summaries[convID])
 		if err != nil {
 			continue
 		}
@@ -600,6 +609,37 @@ func tableExists(db *sql.DB, name string) bool {
 	var found string
 	err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name=?`, name).Scan(&found)
 	return err == nil && found == name
+}
+
+func loadSummariesMap(agyDir string) map[string]summaryMeta {
+	out := make(map[string]summaryMeta)
+	sumPath := SummariesDBPath(agyDir)
+	if _, err := os.Stat(sumPath); err != nil {
+		return out
+	}
+	db, err := openSQLite(sumPath, true)
+	if err != nil {
+		return out
+	}
+	defer db.Close()
+	rows, err := db.Query(`SELECT conversation_id, title, workspace_uris FROM conversation_summaries`)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, title, urisJSON string
+		if err := rows.Scan(&id, &title, &urisJSON); err != nil {
+			continue
+		}
+		var ws string
+		var uris []string
+		if json.Unmarshal([]byte(urisJSON), &uris) == nil && len(uris) > 0 {
+			ws = URIToPath(uris[0])
+		}
+		out[id] = summaryMeta{title: title, workspace: ws}
+	}
+	return out
 }
 
 func readSummaryMeta(agyDir, convID string) (title, workspace string) {

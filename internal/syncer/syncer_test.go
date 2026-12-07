@@ -390,3 +390,87 @@ func TestNamedMultiInstanceClaudeProviders(t *testing.T) {
 		t.Fatalf("claude-personal should ONLY have personal session, got %+v", personalSessions)
 	}
 }
+
+func TestProviderSessionCacheReflectsExternalChanges(t *testing.T) {
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "proj")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cp := claude.NewProvider(filepath.Join(tmp, "claude"))
+	ap := agy.NewProvider(filepath.Join(tmp, "agy"), filepath.Join(tmp, "agy-cfg"))
+	op := opencode.NewProvider(filepath.Join(tmp, "opencode"), filepath.Join(tmp, "opencode-cfg"))
+
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// External writes directly to disk (not through Provider methods) to verify
+	// mtime/size/WAL cache invalidation catches live agent writes.
+	leaf, cpath, err := claude.CreateOrAppendSession(cp.Dir, ws, "c-1", "C1", []model.Turn{
+		{Role: model.RoleUser, Content: "hello c", Timestamp: now},
+	}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aid, _, err := agy.CreateOrAppendSession(ap.Dir, ws, "", "A1", []model.Turn{
+		{Role: model.RoleUser, Content: "hello a", Timestamp: now},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oid, _, err := opencode.CreateOrAppendSession(op.DataDir, ws, "", "O1", []model.Turn{
+		{Role: model.RoleUser, Content: "hello o", Timestamp: now},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, p := range []provider.Provider{cp, ap, op} {
+		// Prime cache twice.
+		s1, err := p.ListSessions("")
+		if err != nil || len(s1) != 1 || len(s1[0].Turns) != 1 {
+			t.Fatalf("%s initial list = %v, %+v", p.Name(), err, s1)
+		}
+		s2, err := p.ListSessions("")
+		if err != nil || len(s2) != 1 || len(s2[0].Turns) != 1 {
+			t.Fatalf("%s cached list = %v, %+v", p.Name(), err, s2)
+		}
+		projs, err := p.DiscoverProjects()
+		if err != nil || len(projs) != 1 || projs[0].Path != ws {
+			t.Fatalf("%s discover projects = %v, %+v", p.Name(), err, projs)
+		}
+	}
+
+	// External appends directly on disk.
+	if _, _, err := claude.CreateOrAppendSession(cp.Dir, ws, "c-1", "C1", []model.Turn{
+		{Role: model.RoleAssistant, Content: "reply c", Timestamp: now.Add(time.Second)},
+	}, leaf); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := agy.CreateOrAppendSession(ap.Dir, ws, aid, "A1", []model.Turn{
+		{Role: model.RoleAssistant, Content: "reply a", Timestamp: now.Add(time.Second)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := opencode.CreateOrAppendSession(op.DataDir, ws, oid, "O1", []model.Turn{
+		{Role: model.RoleAssistant, Content: "reply o", Timestamp: now.Add(time.Second)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, p := range []provider.Provider{cp, ap, op} {
+		s, err := p.ListSessions("")
+		if err != nil || len(s) != 1 || len(s[0].Turns) != 2 {
+			t.Fatalf("%s after external append: err=%v sessions=%+v", p.Name(), err, s)
+		}
+	}
+
+	// External deletion of Claude file should evict from cache.
+	if err := os.Remove(cpath); err != nil {
+		t.Fatal(err)
+	}
+	cs, err := cp.ListSessions("")
+	if err != nil || len(cs) != 0 {
+		t.Fatalf("claude after remove: err=%v sessions=%+v", err, cs)
+	}
+}

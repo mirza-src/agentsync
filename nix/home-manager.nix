@@ -3,7 +3,7 @@
 #   programs.agentsync.enable        CLI package
 #   programs.agentsync.manageConfig  manage ~/.config/agentsync/config.json via Nix (default false so TUI picker can edit it)
 #   programs.agentsync.hooks.enable  declaratively manage ~/.gemini/config/hooks.json (default true)
-#   programs.agentsync.daemon.enable background sync daemon (systemd user service)
+#   programs.agentsync.daemon.enable background sync daemon (systemd on Linux, launchd on macOS)
 self:
 {
   config,

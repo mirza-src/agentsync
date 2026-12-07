@@ -1,17 +1,63 @@
 package opencode
 
 import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
 
 	"github.com/mirza-src/agentsync/internal/claude"
 	"github.com/mirza-src/agentsync/internal/model"
 )
+
+type fileSig struct {
+	exists bool
+	size   int64
+	mtime  int64
+}
+
+func statSig(path string) fileSig {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fileSig{}
+	}
+	return fileSig{exists: true, size: info.Size(), mtime: info.ModTime().UnixNano()}
+}
+
+type pairSig struct {
+	db  fileSig
+	wal fileSig
+}
+
+type openCodeRowKey struct {
+	directory string
+	title     string
+	createdMs int64
+	updatedMs int64
+	msgCount  int
+}
+
+type cachedOpenCodeSession struct {
+	key      openCodeRowKey
+	sess     model.Session
+	hasTurns bool
+}
 
 // Provider implements provider.Provider for OpenCode.
 type Provider struct {
 	DataDir   string // ~/.local/share/opencode
 	ConfigDir string // ~/.config/opencode
 	Alias     model.Source
+
+	mu          sync.Mutex
+	hasSnapshot bool
+	dbSig       pairSig
+	cachedList  []model.Session
+	byID        map[string]cachedOpenCodeSession
 }
 
 func NewProvider(dataDir, configDir string) *Provider {
@@ -45,12 +91,134 @@ func (p *Provider) DisplayName() string {
 
 func (p *Provider) RootDir() string { return p.DataDir }
 
-func (p *Provider) ListSessions(workspaceFilter string) ([]model.Session, error) {
-	sessions, err := ListSessions(p.DataDir, workspaceFilter)
-	for i := range sessions {
-		sessions[i].Source = p.Name()
+func (p *Provider) invalidateCache(sessionID string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.hasSnapshot = false
+	p.dbSig = pairSig{}
+	p.cachedList = nil
+	if sessionID == "" {
+		p.byID = nil
+	} else {
+		delete(p.byID, sessionID)
 	}
-	return sessions, err
+}
+
+func (p *Provider) ListSessions(workspaceFilter string) ([]model.Session, error) {
+	dbPath := DBPath(p.DataDir)
+	curSig := pairSig{
+		db:  statSig(dbPath),
+		wal: statSig(dbPath + "-wal"),
+	}
+	if !curSig.db.exists {
+		p.invalidateCache("")
+		return nil, nil
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if !p.hasSnapshot || p.dbSig != curSig {
+		db, err := openSQLite(dbPath, true)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		defer db.Close()
+
+		var exists string
+		if err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='session_v2'`).Scan(&exists); err != nil {
+			p.hasSnapshot = true
+			p.dbSig = curSig
+			p.cachedList = nil
+			p.byID = nil
+			return nil, nil
+		}
+
+		rows, err := db.Query(`
+			SELECT s.id, s.directory, s.title, s.time_created, s.time_updated,
+			       (SELECT COUNT(*) FROM session_message m WHERE m.session_id = s.id AND m.type IN ('user', 'assistant'))
+			FROM session_v2 s
+			WHERE s.parent_id IS NULL AND s.time_archived IS NULL
+			ORDER BY s.time_updated DESC
+		`)
+		if err != nil {
+			return nil, err
+		}
+
+		type rowMeta struct {
+			id  string
+			key openCodeRowKey
+		}
+		var metas []rowMeta
+		for rows.Next() {
+			var id string
+			var title sql.NullString
+			var k openCodeRowKey
+			if err := rows.Scan(&id, &k.directory, &title, &k.createdMs, &k.updatedMs, &k.msgCount); err != nil {
+				continue
+			}
+			k.title = title.String
+			metas = append(metas, rowMeta{id: id, key: k})
+		}
+		rows.Close()
+
+		if p.byID == nil {
+			p.byID = make(map[string]cachedOpenCodeSession, len(metas))
+		}
+		seen := make(map[string]struct{}, len(metas))
+		list := make([]model.Session, 0, len(metas))
+
+		for _, m := range metas {
+			seen[m.id] = struct{}{}
+			entry, ok := p.byID[m.id]
+			if !ok || entry.key != m.key {
+				s, rerr := readSessionFromDB(db, dbPath, m.id, m.key.directory, m.key.title, m.key.createdMs, m.key.updatedMs)
+				if rerr != nil {
+					continue
+				}
+				entry = cachedOpenCodeSession{
+					key:      m.key,
+					sess:     *s,
+					hasTurns: len(s.Turns) > 0,
+				}
+				p.byID[m.id] = entry
+			}
+			if entry.hasTurns {
+				list = append(list, entry.sess)
+			}
+		}
+
+		for id := range p.byID {
+			if _, ok := seen[id]; !ok {
+				delete(p.byID, id)
+			}
+		}
+
+		sort.Slice(list, func(i, j int) bool {
+			return list[i].UpdatedAt.After(list[j].UpdatedAt)
+		})
+		p.cachedList = list
+		p.dbSig = curSig
+		p.hasSnapshot = true
+	}
+
+	cleanFilter := ""
+	if workspaceFilter != "" {
+		cleanFilter = filepath.Clean(workspaceFilter)
+	}
+	srcName := p.Name()
+	out := make([]model.Session, 0, len(p.cachedList))
+	for _, s := range p.cachedList {
+		if cleanFilter != "" && filepath.Clean(s.Workspace) != cleanFilter {
+			continue
+		}
+		s.Source = srcName
+		out = append(out, s)
+	}
+	return out, nil
 }
 
 func (p *Provider) ReadSession(id string) (*model.Session, error) {
@@ -62,32 +230,76 @@ func (p *Provider) ReadSession(id string) (*model.Session, error) {
 }
 
 func (p *Provider) FindSession(idOrPrefix string) (*model.Session, error) {
-	s, err := FindSession(p.DataDir, idOrPrefix)
-	if s != nil {
-		s.Source = p.Name()
-	}
-	return s, err
-}
-
-func (p *Provider) DiscoverProjects() ([]model.ProjectInfo, error) {
-	projs, err := DiscoverProjects(p.DataDir)
+	sessions, err := p.ListSessions("")
 	if err != nil {
 		return nil, err
 	}
-	for i := range projs {
-		cnt := projs[i].Counts[model.SourceOpenCode]
-		projs[i].Counts = map[model.Source]int{p.Name(): cnt}
+	var matches []model.Session
+	for _, s := range sessions {
+		if s.ID == idOrPrefix {
+			return &s, nil
+		}
+		if strings.HasPrefix(s.ID, idOrPrefix) {
+			matches = append(matches, s)
+		}
 	}
-	return projs, nil
+	if len(matches) == 1 {
+		return &matches[0], nil
+	}
+	if len(matches) > 1 {
+		return nil, fmt.Errorf("ambiguous opencode session prefix %q (%d matches)", idOrPrefix, len(matches))
+	}
+	return nil, os.ErrNotExist
+}
+
+func (p *Provider) DiscoverProjects() ([]model.ProjectInfo, error) {
+	sessions, err := p.ListSessions("")
+	if err != nil {
+		return nil, err
+	}
+	byPath := make(map[string]*model.ProjectInfo)
+	for _, s := range sessions {
+		if s.Workspace == "" {
+			continue
+		}
+		ws := filepath.Clean(s.Workspace)
+		proj, ok := byPath[ws]
+		if !ok {
+			proj = &model.ProjectInfo{
+				Path:   ws,
+				Counts: map[model.Source]int{},
+			}
+			byPath[ws] = proj
+		}
+		proj.Counts[p.Name()]++
+		if s.UpdatedAt.After(proj.LastModified) {
+			proj.LastModified = s.UpdatedAt
+		}
+	}
+	out := make([]model.ProjectInfo, 0, len(byPath))
+	for _, proj := range byPath {
+		out = append(out, *proj)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Path < out[j].Path
+	})
+	return out, nil
 }
 
 func (p *Provider) CreateOrAppendSession(workspace, sessionID, title string, turns []model.Turn, _ string) (string, string, string, error) {
 	id, dbPath, err := CreateOrAppendSession(p.DataDir, workspace, sessionID, title, turns)
+	if err == nil {
+		p.invalidateCache(id)
+	}
 	return id, "", dbPath, err
 }
 
 func (p *Provider) MoveSession(sessionID, targetWorkspace string) (string, string, error) {
-	return MoveSession(p.DataDir, sessionID, targetWorkspace)
+	oldWS, dbPath, err := MoveSession(p.DataDir, sessionID, targetWorkspace)
+	if err == nil {
+		p.invalidateCache(sessionID)
+	}
+	return oldWS, dbPath, err
 }
 
 func (p *Provider) SessionPath(_, _ string) string {
