@@ -83,12 +83,6 @@ in
 
     daemon = {
       enable = mkEnableOption "the agentsync background sync daemon";
-      host = mkOption {
-        type = types.nullOr types.str;
-        default = null;
-        example = "legion";
-        description = "Only start the daemon on this hostname.";
-      };
       extraPath = mkOption {
         type = types.listOf types.str;
         default = [
@@ -148,9 +142,6 @@ in
           Unit = {
             Description = "agentsync bidirectional agent session sync daemon";
             After = [ "graphical-session.target" ];
-          }
-          // lib.optionalAttrs (cfg.daemon.host != null) {
-            ConditionHost = cfg.daemon.host;
           };
           Service = {
             ExecStart = "${exe} daemon";
