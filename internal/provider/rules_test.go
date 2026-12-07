@@ -89,4 +89,30 @@ func TestResolveRulesMultiAgent(t *testing.T) {
 	if err != nil || r3 != "claude <-> agy" {
 		t.Fatalf("BuildRuleFromFlags(claude, agy, true) = %q, %v", r3, err)
 	}
+
+	// Negation: "* -> ~claude" means everyone sends to every agent except claude:
+	// claude->agy, claude->opencode, agy->opencode, opencode->agy (4 pairs; nothing into claude).
+	negPairs, err := reg.ResolveRules([]string{"* -> ~claude"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(negPairs) != 4 {
+		t.Fatalf("expected 4 pairs for '* -> ~claude', got %d", len(negPairs))
+	}
+	if reg.AllowsDirection([]string{"* -> ~claude"}, "agy", "claude") ||
+		reg.AllowsDirection([]string{"* -> ~claude"}, "opencode", "claude") {
+		t.Fatalf("'* -> ~claude' must never allow writes into claude")
+	}
+	if !reg.AllowsDirection([]string{"* -> ~claude"}, "claude", "agy") ||
+		!reg.AllowsDirection([]string{"* -> ~claude"}, "claude", "opencode") ||
+		!reg.AllowsDirection([]string{"* -> ~claude"}, "agy", "opencode") ||
+		!reg.AllowsDirection([]string{"* -> ~claude"}, "opencode", "agy") {
+		t.Fatalf("'* -> ~claude' missing expected outgoing/peer pairs")
+	}
+
+	// "!claude" works identically to "~claude".
+	bangPairs, err := reg.ResolveRules([]string{"* -> !claude"})
+	if err != nil || len(bangPairs) != 4 {
+		t.Fatalf("expected 4 pairs for '* -> !claude', got %d (err=%v)", len(bangPairs), err)
+	}
 }

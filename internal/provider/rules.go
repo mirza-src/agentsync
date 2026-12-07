@@ -13,6 +13,7 @@ import (
 // Canonical rule grammar (case-insensitive):
 //   - "* <-> *" (or "all")     : full mesh across every registered agent
 //   - "* -> agy"               : every other agent syncs into agy
+//   - "* -> ~claude"           : every agent syncs into every agent except claude (negation: ~ or !)
 //   - "claude -> *"            : claude syncs out to every other agent
 //   - "claude <-> agy"         : bidirectional between claude and agy
 //   - "claude+codex -> agy"    : multiple sources into one or more targets
@@ -52,6 +53,34 @@ func (r *Registry) ResolveRules(rules []string) ([][2]Provider, error) {
 		if expr == "*" || expr == "all" {
 			return r.All(), nil
 		}
+		// Negation selector: "~claude", "!claude", "~claude+opencode", or "~claude+~opencode"
+		// expands to all registered providers EXCEPT the excluded ones.
+		if strings.HasPrefix(expr, "~") || strings.HasPrefix(expr, "!") {
+			rawExcl := strings.TrimLeft(expr, "~!")
+			excluded := make(map[model.Source]bool)
+			for _, piece := range strings.Split(rawExcl, "+") {
+				name := strings.TrimLeft(strings.TrimSpace(piece), "~!")
+				if name == "" {
+					continue
+				}
+				p, err := r.MustGet(model.Source(name))
+				if err != nil {
+					return nil, err
+				}
+				excluded[p.Name()] = true
+			}
+			if len(excluded) == 0 {
+				return nil, fmt.Errorf("empty negated agent selector %q", expr)
+			}
+			var out []Provider
+			for _, p := range r.All() {
+				if !excluded[p.Name()] {
+					out = append(out, p)
+				}
+			}
+			return out, nil
+		}
+
 		var out []Provider
 		for _, piece := range strings.Split(expr, "+") {
 			name := strings.TrimSpace(piece)
