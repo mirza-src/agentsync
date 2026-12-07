@@ -3,6 +3,7 @@ package syncer
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -473,4 +474,168 @@ func TestProviderSessionCacheReflectsExternalChanges(t *testing.T) {
 	if err != nil || len(cs) != 0 {
 		t.Fatalf("claude after remove: err=%v sessions=%+v", err, cs)
 	}
+}
+
+func TestToolCallSyncNativeAndProseModes(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+
+	t.Run("native maps tool_use/tool_result and drops noise tools", func(t *testing.T) {
+		tmp := t.TempDir()
+		ws := filepath.Join(tmp, "repo")
+		if err := os.MkdirAll(ws, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := config.Default()
+		cfg.ClaudeDir = filepath.Join(tmp, "claude")
+		cfg.AgyDir = filepath.Join(tmp, "agy")
+		cfg.AgyConfigDir = filepath.Join(tmp, "agy-cfg")
+		cfg.OpenCodeDir = filepath.Join(tmp, "opencode")
+		cfg.OpenCodeConfigDir = filepath.Join(tmp, "opencode-cfg")
+		cfg.StateDir = filepath.Join(tmp, "state")
+		cfg.DefaultRules = []string{"* <-> *"}
+		cfg.AllProjects = true
+		cfg.ToolMode = model.ToolModeNative
+
+		reg := provider.DefaultRegistry(cfg)
+		st, err := state.Open(cfg.StateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		// Seed a Claude session with a Read tool_use + tool_result and an internal TodoWrite noise tool.
+		readTool, ok := model.NormalizeToolCall("toolu_orig_1", "read_file", map[string]any{"Path": "/tmp/foo.go"})
+		if !ok {
+			t.Fatal("expected read_file to normalize")
+		}
+		readTool.Result = "package foo"
+		if _, ok := model.NormalizeToolCall("toolu_noise", "update_steps", map[string]any{"steps": []any{}}); ok {
+			t.Fatal("expected update_steps to be filtered as noise")
+		}
+
+		// Write directly into Claude (with native tool_use + tool_result), then sync to OpenCode and back.
+		_, cpath, err := claude.CreateOrAppendSession(cfg.ClaudeDir, ws, "sess-tool-1", "Tool Sync", []model.Turn{
+			{Role: model.RoleUser, Content: "please inspect foo.go", Timestamp: now},
+			{Role: model.RoleAssistant, Content: "Checking foo.go now.", ToolCalls: []model.ToolCall{readTool}, Timestamp: now.Add(time.Second)},
+			{Role: model.RoleAssistant, ToolCalls: []model.ToolCall{{
+				ID:      "call_2",
+				Name:    "bash",
+				Input:   map[string]any{"command": "go test ./...", "description": "Run tests"},
+				Summary: "Ran: Run tests",
+			}}, Timestamp: now.Add(2 * time.Second)},
+		}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Verify raw Claude JSONL contains structured tool_use + tool_result and ZERO "[tool:" text dumps.
+		rawBytes, err := os.ReadFile(cpath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw := string(rawBytes)
+		if strings.Contains(raw, "[tool:") {
+			t.Fatalf("Claude JSONL should not contain raw [tool: ...] text dumps:\n%s", raw)
+		}
+		if !strings.Contains(raw, `"type":"tool_use"`) || !strings.Contains(raw, `"name":"Read"`) || !strings.Contains(raw, `"name":"Bash"`) {
+			t.Fatalf("Claude JSONL missing structured tool_use blocks:\n%s", raw)
+		}
+		if !strings.Contains(raw, `"type":"tool_result"`) {
+			t.Fatalf("Claude JSONL missing paired tool_result blocks:\n%s", raw)
+		}
+
+		// Sync to OpenCode and Agy.
+		if _, err := SyncSessions(cfg, reg, st, Options{}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Re-read OpenCode session: should have preserved structured ToolCalls.
+		ocProv, _ := reg.Get(model.SourceOpenCode)
+		ocSessions, err := ocProv.ListSessions("")
+		if err != nil || len(ocSessions) != 1 {
+			t.Fatalf("expected 1 opencode session, got err=%v len=%d", err, len(ocSessions))
+		}
+		if len(ocSessions[0].Turns) != 3 {
+			t.Fatalf("expected 3 turns in opencode, got %d: %+v", len(ocSessions[0].Turns), ocSessions[0].Turns)
+		}
+		if len(ocSessions[0].Turns[1].ToolCalls) != 1 || ocSessions[0].Turns[1].ToolCalls[0].Name != "read" {
+			t.Fatalf("expected normalized 'read' tool in opencode turn 1, got %+v", ocSessions[0].Turns[1].ToolCalls)
+		}
+		if ocSessions[0].Turns[1].ToolCalls[0].Result != "package foo" {
+			t.Fatalf("expected preserved tool result in opencode, got %q", ocSessions[0].Turns[1].ToolCalls[0].Result)
+		}
+
+		// Second sync must be a no-op (idempotent).
+		stats2, err := SyncSessions(cfg, reg, st, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(stats2.SessionsCreated) != 0 || len(stats2.SessionsUpdated) != 0 {
+			t.Fatalf("expected idempotent second sync, got %+v", stats2)
+		}
+	})
+
+	t.Run("none mode syncs prose only", func(t *testing.T) {
+		tmp := t.TempDir()
+		ws := filepath.Join(tmp, "repo")
+		if err := os.MkdirAll(ws, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := config.Default()
+		cfg.ClaudeDir = filepath.Join(tmp, "claude")
+		cfg.AgyDir = filepath.Join(tmp, "agy")
+		cfg.AgyConfigDir = filepath.Join(tmp, "agy-cfg")
+		cfg.OpenCodeDir = filepath.Join(tmp, "opencode")
+		cfg.OpenCodeConfigDir = filepath.Join(tmp, "opencode-cfg")
+		cfg.StateDir = filepath.Join(tmp, "state")
+		cfg.DefaultRules = []string{"* <-> *"}
+		cfg.AllProjects = true
+		cfg.ToolMode = model.ToolModeNone
+
+		reg := provider.DefaultRegistry(cfg)
+		st, err := state.Open(cfg.StateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		readTool, _ := model.NormalizeToolCall("toolu_p1", "Read", map[string]any{"file_path": "/tmp/a.go"})
+		if _, _, err := claude.CreateOrAppendSession(cfg.ClaudeDir, ws, "sess-prose-1", "Prose Only", []model.Turn{
+			{Role: model.RoleUser, Content: "summarize a.go", Timestamp: now},
+			{Role: model.RoleAssistant, ToolCalls: []model.ToolCall{readTool}, Timestamp: now.Add(time.Second)},
+			{Role: model.RoleAssistant, Content: "a.go defines the HTTP server.", Timestamp: now.Add(2 * time.Second)},
+		}, ""); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := SyncSessions(cfg, reg, st, Options{}); err != nil {
+			t.Fatal(err)
+		}
+
+		// OpenCode should have ONLY the 2 prose turns (tool-only turn dropped, zero ToolCalls).
+		ocProv, _ := reg.Get(model.SourceOpenCode)
+		ocSessions, err := ocProv.ListSessions("")
+		if err != nil || len(ocSessions) != 1 {
+			t.Fatalf("expected 1 opencode session, got err=%v len=%d", err, len(ocSessions))
+		}
+		if len(ocSessions[0].Turns) != 2 {
+			t.Fatalf("expected 2 prose turns in opencode, got %d: %+v", len(ocSessions[0].Turns), ocSessions[0].Turns)
+		}
+		for _, turn := range ocSessions[0].Turns {
+			if len(turn.ToolCalls) != 0 {
+				t.Fatalf("expected 0 tool calls in prose mode, got %+v", turn.ToolCalls)
+			}
+		}
+
+		// Idempotent second sync.
+		stats2, err := SyncSessions(cfg, reg, st, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(stats2.SessionsCreated) != 0 || len(stats2.SessionsUpdated) != 0 {
+			t.Fatalf("expected idempotent second sync in prose mode, got %+v", stats2)
+		}
+	})
 }

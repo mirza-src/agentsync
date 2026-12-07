@@ -59,6 +59,7 @@ in
         syncMemories = true;
         assetMode = "copy";
         sessionEngine = "native";
+        toolMode = "native";
         preserveSymlinks = true;
         intervalSeconds = 30;
       };

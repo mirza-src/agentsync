@@ -2,7 +2,6 @@ package agy
 
 import (
 	"encoding/json"
-	"fmt"
 	"strings"
 	"time"
 
@@ -369,13 +368,13 @@ func decodeStepPayload(stepIdx, stepType int, payload []byte) (model.Turn, bool)
 			return model.Turn{}, false
 		}
 		return model.Turn{
-			ID:            turnID,
-			Role:          model.RoleAssistant,
-			Content:       text,
-			Thinking:      thinking,
-			ToolSummaries: tools,
-			Timestamp:     ts,
-			SourceIndex:   stepIdx,
+			ID:          turnID,
+			Role:        model.RoleAssistant,
+			Content:     text,
+			Thinking:    thinking,
+			ToolCalls:   tools,
+			Timestamp:   ts,
+			SourceIndex: stepIdx,
 		}, true
 	}
 	return model.Turn{}, false
@@ -450,7 +449,7 @@ func decodeUserInputText(b []byte) string {
 	return strings.Join(items, "\n")
 }
 
-func decodePlannerResponse(b []byte) (text string, thinking string, tools []string) {
+func decodePlannerResponse(b []byte) (text string, thinking string, tools []model.ToolCall) {
 	var f1, f8 string
 	for len(b) > 0 {
 		num, typ, n := protowire.ConsumeTag(b)
@@ -470,8 +469,8 @@ func decodePlannerResponse(b []byte) (text string, thinking string, tools []stri
 			case 3:
 				thinking = string(v)
 			case 7:
-				if summary := decodeToolCall(v); summary != "" {
-					tools = append(tools, summary)
+				if tc, ok := decodeToolCall(v); ok {
+					tools = append(tools, tc)
 				}
 			case 8:
 				f8 = string(v)
@@ -492,8 +491,8 @@ func decodePlannerResponse(b []byte) (text string, thinking string, tools []stri
 	return text, thinking, tools
 }
 
-func decodeToolCall(b []byte) string {
-	var name, argsJSON string
+func decodeToolCall(b []byte) (model.ToolCall, bool) {
+	var id, name, argsJSON string
 	for len(b) > 0 {
 		num, typ, n := protowire.ConsumeTag(b)
 		if n < 0 {
@@ -507,6 +506,8 @@ func decodeToolCall(b []byte) string {
 			}
 			b = b[m:]
 			switch num {
+			case 1:
+				id = string(v)
 			case 2:
 				name = string(v)
 			case 3:
@@ -521,22 +522,13 @@ func decodeToolCall(b []byte) string {
 		}
 	}
 	if name == "" {
-		return ""
+		return model.ToolCall{}, false
 	}
-	var m map[string]any
-	if err := json.Unmarshal([]byte(argsJSON), &m); err == nil {
-		for _, k := range []string{"Path", "CommandLine", "query", "Prompt"} {
-			if v, ok := m[k]; ok {
-				if s, ok := v.(string); ok && s != "" {
-					if len(s) > 100 {
-						s = s[:100] + "..."
-					}
-					return fmt.Sprintf("[tool: %s %s=%q]", name, k, s)
-				}
-			}
-		}
+	var args map[string]any
+	if argsJSON != "" {
+		_ = json.Unmarshal([]byte(argsJSON), &args)
 	}
-	return fmt.Sprintf("[tool: %s]", name)
+	return model.NormalizeToolCall(id, name, args)
 }
 
 func extractFirstStringField(b []byte, target protowire.Number) string {

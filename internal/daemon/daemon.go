@@ -38,6 +38,7 @@ type RunOptions struct {
 	Rules         []string
 	AssetMode     model.AssetMode
 	SessionEngine model.SessionEngine
+	ToolMode      model.ToolMode
 	Interval      time.Duration
 	SyncSessions  bool
 	SyncSkills    bool
@@ -124,6 +125,12 @@ func Run(ctx context.Context, cfg config.Config, reg *provider.Registry, st *sta
 		}
 		return c.SessionEngine
 	}
+	effectiveToolMode := func(c config.Config) model.ToolMode {
+		if opts.ToolMode != "" {
+			return opts.ToolMode
+		}
+		return c.ToolMode
+	}
 
 	status := Status{
 		PID:       os.Getpid(),
@@ -149,6 +156,7 @@ func Run(ctx context.Context, cfg config.Config, reg *provider.Registry, st *sta
 			Rules:         opts.Rules,
 			AssetMode:     effectiveMode(cfg),
 			SessionEngine: effectiveEngine(cfg),
+			ToolMode:      effectiveToolMode(cfg),
 			Log:           logf,
 		}
 		var combined model.SyncStats

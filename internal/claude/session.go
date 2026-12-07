@@ -40,10 +40,13 @@ type rawMessage struct {
 }
 
 type contentBlock struct {
-	Type  string          `json:"type"`
-	Text  string          `json:"text,omitempty"`
-	Name  string          `json:"name,omitempty"`
-	Input json.RawMessage `json:"input,omitempty"`
+	Type      string          `json:"type"`
+	ID        string          `json:"id,omitempty"`
+	Text      string          `json:"text,omitempty"`
+	Name      string          `json:"name,omitempty"`
+	Input     json.RawMessage `json:"input,omitempty"`
+	ToolUseID string          `json:"tool_use_id,omitempty"`
+	Content   json.RawMessage `json:"content,omitempty"`
 }
 
 type historyEntry struct {
@@ -114,7 +117,10 @@ func ReadSession(jsonlPath string) (*model.Session, error) {
 					}
 
 					if !rec.IsSidechain && !rec.IsMeta && (rec.Type == "user" || rec.Type == "assistant") && len(rec.Message) > 0 {
-						turn, ok := extractTurn(rec, ts, turnIdx)
+						turn, toolResults, ok := extractTurn(rec, ts, turnIdx)
+						if len(toolResults) > 0 && len(sess.Turns) > 0 {
+							attachToolResults(sess.Turns, toolResults)
+						}
 						if ok {
 							sess.Turns = append(sess.Turns, turn)
 							turnIdx++
@@ -155,10 +161,10 @@ func ReadSession(jsonlPath string) (*model.Session, error) {
 	return sess, nil
 }
 
-func extractTurn(rec rawRecord, ts time.Time, idx int) (model.Turn, bool) {
+func extractTurn(rec rawRecord, ts time.Time, idx int) (model.Turn, map[string]string, bool) {
 	var msg rawMessage
 	if err := json.Unmarshal(rec.Message, &msg); err != nil {
-		return model.Turn{}, false
+		return model.Turn{}, nil, false
 	}
 
 	role := model.RoleUser
@@ -167,7 +173,8 @@ func extractTurn(rec rawRecord, ts time.Time, idx int) (model.Turn, bool) {
 	}
 
 	var textParts []string
-	var toolSummaries []string
+	var toolCalls []model.ToolCall
+	var toolResults map[string]string
 
 	// Content may be a JSON string or an array of blocks.
 	var strContent string
@@ -187,24 +194,84 @@ func extractTurn(rec rawRecord, ts time.Time, idx int) (model.Turn, bool) {
 						textParts = append(textParts, s)
 					}
 				case "tool_use":
-					toolSummaries = append(toolSummaries, formatToolSummary(b.Name, b.Input))
+					var args map[string]any
+					if len(b.Input) > 0 {
+						_ = json.Unmarshal(b.Input, &args)
+					}
+					if tc, ok := model.NormalizeToolCall(b.ID, b.Name, args); ok {
+						toolCalls = append(toolCalls, tc)
+					}
+				case "tool_result":
+					if b.ToolUseID != "" {
+						if res := extractToolResultText(b.Content); res != "" {
+							if toolResults == nil {
+								toolResults = make(map[string]string)
+							}
+							toolResults[b.ToolUseID] = res
+						}
+					}
 				}
 			}
 		}
 	}
 
-	if len(textParts) == 0 && len(toolSummaries) == 0 {
-		return model.Turn{}, false
+	if len(textParts) == 0 && len(toolCalls) == 0 {
+		return model.Turn{}, toolResults, false
 	}
 
 	return model.Turn{
-		ID:            rec.UUID,
-		Role:          role,
-		Content:       strings.Join(textParts, "\n\n"),
-		ToolSummaries: toolSummaries,
-		Timestamp:     ts,
-		SourceIndex:   idx,
-	}, true
+		ID:          rec.UUID,
+		Role:        role,
+		Content:     strings.Join(textParts, "\n\n"),
+		ToolCalls:   toolCalls,
+		Timestamp:   ts,
+		SourceIndex: idx,
+	}, toolResults, true
+}
+
+func extractToolResultText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return strings.TrimSpace(s)
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(raw, &blocks); err == nil {
+		var parts []string
+		for _, b := range blocks {
+			if t := strings.TrimSpace(b.Text); t != "" {
+				parts = append(parts, t)
+			}
+		}
+		return strings.Join(parts, "\n")
+	}
+	return ""
+}
+
+func attachToolResults(turns []model.Turn, results map[string]string) {
+	// Search backwards since tool_result immediately follows its assistant tool_use turn.
+	for i := len(turns) - 1; i >= 0 && len(results) > 0; i-- {
+		if turns[i].Role != model.RoleAssistant || len(turns[i].ToolCalls) == 0 {
+			continue
+		}
+		matched := false
+		for j := range turns[i].ToolCalls {
+			id := turns[i].ToolCalls[j].ID
+			if res, ok := results[id]; ok {
+				turns[i].ToolCalls[j].Result = res
+				delete(results, id)
+				matched = true
+			}
+		}
+		if matched {
+			break
+		}
+	}
 }
 
 func isNoiseUserText(s string) bool {
@@ -215,21 +282,26 @@ func isNoiseUserText(s string) bool {
 		strings.HasPrefix(s, "<system-reminder>")
 }
 
-func formatToolSummary(name string, rawInput json.RawMessage) string {
-	var m map[string]any
-	if err := json.Unmarshal(rawInput, &m); err == nil {
-		for _, k := range []string{"file_path", "path", "command", "pattern", "query", "url", "description"} {
-			if v, ok := m[k]; ok {
-				if s, ok := v.(string); ok && s != "" {
-					if len(s) > 100 {
-						s = s[:100] + "..."
-					}
-					return fmt.Sprintf("[tool: %s %s=%q]", name, k, s)
-				}
+func sanitizeToolUseID(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw != "" {
+		var sb strings.Builder
+		for i := 0; i < len(raw); i++ {
+			c := raw[i]
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+				sb.WriteByte(c)
+			} else {
+				sb.WriteByte('_')
 			}
 		}
+		if s := sb.String(); s != "" {
+			if len(s) > 64 {
+				s = s[:64]
+			}
+			return s
+		}
 	}
-	return fmt.Sprintf("[tool: %s]", name)
+	return "toolu_as_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:20]
 }
 
 func summarizeTitle(s string) string {
@@ -428,25 +500,25 @@ func CreateOrAppendSession(claudeDir, workspace, sessionID, title string, turns 
 	}
 
 	prev := parentUUID
+	usedToolIDs := make(map[string]bool)
 	for _, t := range turns {
 		text := t.RenderedText()
-		if strings.TrimSpace(text) == "" {
-			continue
-		}
 		ts := t.Timestamp
 		if ts.IsZero() {
 			ts = time.Now().UTC()
 		}
-		entryUUID := uuid.NewString()
-		var parentPtr *string
-		if prev != "" {
-			p := prev
-			parentPtr = &p
-		}
 
-		var rec map[string]any
 		if t.Role == model.RoleUser {
-			rec = map[string]any{
+			if text == "" {
+				continue
+			}
+			entryUUID := uuid.NewString()
+			var parentPtr *string
+			if prev != "" {
+				p := prev
+				parentPtr = &p
+			}
+			rec := map[string]any{
 				"parentUuid":  parentPtr,
 				"isSidechain": false,
 				"type":        "user",
@@ -462,26 +534,80 @@ func CreateOrAppendSession(claudeDir, workspace, sessionID, title string, turns 
 				"sessionId":  sessionID,
 				"version":    "2.1.332",
 			}
-		} else {
-			rec = map[string]any{
-				"parentUuid":  parentPtr,
-				"isSidechain": false,
-				"type":        "assistant",
-				"message": map[string]any{
-					"id":      "msg_agentsync_" + entryUUID[:8],
-					"type":    "message",
-					"role":    "assistant",
-					"model":   "agentsync-imported",
-					"content": []map[string]any{{"type": "text", "text": text}},
-				},
-				"uuid":       entryUUID,
-				"timestamp":  ts.UTC().Format(time.RFC3339Nano),
-				"userType":   "external",
-				"entrypoint": "cli",
-				"cwd":        ws,
-				"sessionId":  sessionID,
-				"version":    "2.1.332",
+			line, merr := json.Marshal(rec)
+			if merr != nil {
+				return "", "", merr
 			}
+			buf.Write(line)
+			buf.WriteByte('\n')
+			prev = entryUUID
+			continue
+		}
+
+		// Assistant turn: build structured text + native tool_use blocks.
+		var blocks []map[string]any
+		if text != "" {
+			blocks = append(blocks, map[string]any{
+				"type": "text",
+				"text": text,
+			})
+		}
+		var toolResults []map[string]any
+		for _, tc := range t.ToolCalls {
+			toolName, toolInput := tc.ToClaude()
+			if toolName == "" {
+				continue
+			}
+			callID := sanitizeToolUseID(tc.ID)
+			if !strings.HasPrefix(callID, "toolu_") || usedToolIDs[callID] {
+				callID = "toolu_as_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:20]
+			}
+			usedToolIDs[callID] = true
+			blocks = append(blocks, map[string]any{
+				"type":  "tool_use",
+				"id":    callID,
+				"name":  toolName,
+				"input": toolInput,
+			})
+			toolResults = append(toolResults, map[string]any{
+				"type":        "tool_result",
+				"tool_use_id": callID,
+				"content":     tc.ResultText(),
+			})
+		}
+		if len(blocks) == 0 {
+			continue
+		}
+
+		entryUUID := uuid.NewString()
+		var parentPtr *string
+		if prev != "" {
+			p := prev
+			parentPtr = &p
+		}
+		stopReason := "end_turn"
+		if len(toolResults) > 0 {
+			stopReason = "tool_use"
+		}
+		rec := map[string]any{
+			"parentUuid":  parentPtr,
+			"isSidechain": false,
+			"type":        "assistant",
+			"message": map[string]any{
+				"id":          "msg_agentsync_" + entryUUID[:8],
+				"type":        "message",
+				"role":        "assistant",
+				"model":       "agentsync-imported",
+				"content":     blocks,
+				"stop_reason": stopReason,
+			},
+			"uuid":       entryUUID,
+			"timestamp":  ts.UTC().Format(time.RFC3339Nano),
+			"userType":   "external",
+			"entrypoint": "cli",
+			"cwd":        ws,
+			"sessionId":  sessionID,
+			"version":    "2.1.332",
 		}
 		line, merr := json.Marshal(rec)
 		if merr != nil {
@@ -490,6 +616,36 @@ func CreateOrAppendSession(claudeDir, workspace, sessionID, title string, turns 
 		buf.Write(line)
 		buf.WriteByte('\n')
 		prev = entryUUID
+
+		// Anthropic's API requires every tool_use block to be immediately followed
+		// by a matching user tool_result record.
+		if len(toolResults) > 0 {
+			resUUID := uuid.NewString()
+			p := prev
+			resRec := map[string]any{
+				"parentUuid":  &p,
+				"isSidechain": false,
+				"type":        "user",
+				"message": map[string]any{
+					"role":    "user",
+					"content": toolResults,
+				},
+				"uuid":       resUUID,
+				"timestamp":  ts.Add(time.Millisecond).UTC().Format(time.RFC3339Nano),
+				"userType":   "external",
+				"entrypoint": "cli",
+				"cwd":        ws,
+				"sessionId":  sessionID,
+				"version":    "2.1.332",
+			}
+			rline, merr := json.Marshal(resRec)
+			if merr != nil {
+				return "", "", merr
+			}
+			buf.Write(rline)
+			buf.WriteByte('\n')
+			prev = resUUID
+		}
 	}
 
 	if prev != "" {

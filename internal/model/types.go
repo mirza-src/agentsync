@@ -63,20 +63,15 @@ type Turn struct {
 	Role          Role
 	Content       string
 	Thinking      string
+	ToolCalls     []ToolCall
 	ToolSummaries []string
 	Timestamp     time.Time
 	SourceIndex   int
 }
 
+// RenderedText returns the human-readable prose text of the turn (never raw [tool: ...] dumps).
 func (t Turn) RenderedText() string {
-	var parts []string
-	if s := strings.TrimSpace(t.Content); s != "" {
-		parts = append(parts, s)
-	}
-	if len(t.ToolSummaries) > 0 {
-		parts = append(parts, strings.Join(t.ToolSummaries, "\n"))
-	}
-	return strings.Join(parts, "\n\n")
+	return strings.TrimSpace(t.Content)
 }
 
 type Session struct {

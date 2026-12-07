@@ -18,6 +18,7 @@ type Options struct {
 	Rules         []string // optional CLI override rules (repeatable --rule or --from/--to)
 	AssetMode     model.AssetMode
 	SessionEngine model.SessionEngine
+	ToolMode      model.ToolMode
 	ProjectFilter string // optional single project override
 	DryRun        bool
 	Log           func(format string, args ...any)
@@ -61,6 +62,33 @@ func globalRules(cfg config.Config, opts Options) []string {
 		return opts.Rules
 	}
 	return cfg.EffectiveGlobalRules()
+}
+
+func toolModeForWorkspace(cfg config.Config, opts Options, workspace string) model.ToolMode {
+	if opts.ToolMode != "" {
+		return opts.ToolMode
+	}
+	return cfg.ToolModeForProject(workspace)
+}
+
+func prepareTurnsForSync(turns []model.Turn, mode model.ToolMode) []model.Turn {
+	out := make([]model.Turn, 0, len(turns))
+	for _, t := range turns {
+		if mode == model.ToolModeNone {
+			t.ToolCalls = nil
+			t.ToolSummaries = nil
+			if t.RenderedText() == "" {
+				continue
+			}
+			out = append(out, t)
+			continue
+		}
+		if t.RenderedText() == "" && len(t.ToolCalls) == 0 {
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
 }
 
 func engineForWorkspace(cfg config.Config, opts Options, workspace string) model.SessionEngine {
@@ -186,14 +214,20 @@ func syncOneSession(cfg config.Config, st *state.Store, src, dst provider.Provid
 			return
 		}
 
-		opts.logf("[%s->%s native] create %s (%d turns) in %s", src.Name(), dst.Name(), s.Title, len(s.Turns), s.Workspace)
+		toolMode := toolModeForWorkspace(cfg, opts, s.Workspace)
+		prepared := prepareTurnsForSync(s.Turns, toolMode)
+		if len(prepared) == 0 {
+			return
+		}
+
+		opts.logf("[%s->%s native] create %s (%d turns) in %s", src.Name(), dst.Name(), s.Title, len(prepared), s.Workspace)
 		if !opts.DryRun {
-			dstID, dstCursor, _, err := dst.CreateOrAppendSession(s.Workspace, "", s.Title, s.Turns, "")
+			dstID, dstCursor, _, err := dst.CreateOrAppendSession(s.Workspace, "", s.Title, prepared, "")
 			if err != nil {
 				stats.Errors = append(stats.Errors, fmt.Sprintf("create %s from %s %s: %v", dst.Name(), src.Name(), s.ID, err))
 				return
 			}
-			dstTurns := len(s.Turns)
+			dstTurns := len(prepared)
 			if created, rerr := dst.ReadSession(dstID); rerr == nil && created != nil {
 				dstTurns = len(created.Turns)
 			}
@@ -236,17 +270,28 @@ func syncOneSession(cfg config.Config, st *state.Store, src, dst provider.Provid
 		return
 	}
 
-	opts.logf("[%s->%s native] append +%d turns to %s %s (%s)", src.Name(), dst.Name(), len(delta), dst.Name(), shortID(dstID), s.Title)
+	toolMode := toolModeForWorkspace(cfg, opts, s.Workspace)
+	prepared := prepareTurnsForSync(delta, toolMode)
+	if len(prepared) == 0 {
+		if !opts.DryRun {
+			link.SetTurnsSyncedFor(src.Name(), len(s.Turns))
+			link.SetCursorFor(src.Name(), s.LastUUID)
+			_ = st.UpsertLink(*link)
+		}
+		return
+	}
+
+	opts.logf("[%s->%s native] append +%d turns to %s %s (%s)", src.Name(), dst.Name(), len(prepared), dst.Name(), shortID(dstID), s.Title)
 	if !opts.DryRun {
 		if cfg.BackupBeforeWrite {
 			_, _ = st.BackupFile(dst.SessionPath(s.Workspace, dstID))
 		}
-		_, newCursor, _, err := dst.CreateOrAppendSession(s.Workspace, dstID, s.Title, delta, link.CursorFor(dst.Name()))
+		_, newCursor, _, err := dst.CreateOrAppendSession(s.Workspace, dstID, s.Title, prepared, link.CursorFor(dst.Name()))
 		if err != nil {
 			stats.Errors = append(stats.Errors, fmt.Sprintf("append %s %s: %v", dst.Name(), dstID, err))
 			return
 		}
-		dstTurns := link.TurnsSyncedFor(dst.Name()) + len(delta)
+		dstTurns := link.TurnsSyncedFor(dst.Name()) + len(prepared)
 		if updated, rerr := dst.ReadSession(dstID); rerr == nil && updated != nil {
 			dstTurns = len(updated.Turns)
 		}

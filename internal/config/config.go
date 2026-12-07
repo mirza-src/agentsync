@@ -32,6 +32,7 @@ type ProjectRule struct {
 	SyncMemories  *bool               `json:"syncMemories,omitempty"`
 	AssetMode     model.AssetMode     `json:"assetMode,omitempty"`
 	SessionEngine model.SessionEngine `json:"sessionEngine,omitempty"`
+	ToolMode      model.ToolMode      `json:"toolMode,omitempty"`
 }
 
 func (p *ProjectRule) UnmarshalJSON(data []byte) error {
@@ -66,6 +67,7 @@ type Config struct {
 	SyncMemories      bool                `json:"syncMemories"`
 	AssetMode         model.AssetMode     `json:"assetMode"`
 	SessionEngine     model.SessionEngine `json:"sessionEngine"`
+	ToolMode          model.ToolMode      `json:"toolMode"`
 	IntervalSeconds   int                 `json:"intervalSeconds"`
 	BackupBeforeWrite bool                `json:"backupBeforeWrite"`
 	PreserveSymlinks  bool                `json:"preserveSymlinks"`
@@ -104,6 +106,7 @@ func Default() Config {
 		SyncMemories:      true,
 		AssetMode:         model.AssetModeCopy,
 		SessionEngine:     model.EngineNative,
+		ToolMode:          model.ToolModeNative,
 		IntervalSeconds:   30,
 		BackupBeforeWrite: true,
 		PreserveSymlinks:  true,
@@ -175,6 +178,9 @@ func (c *Config) Normalize() {
 	}
 	if c.SessionEngine == "" {
 		c.SessionEngine = model.EngineNative
+	}
+	if c.ToolMode == "" {
+		c.ToolMode = model.ToolModeNative
 	}
 	if c.IntervalSeconds <= 0 {
 		c.IntervalSeconds = 30
@@ -310,6 +316,16 @@ func (c Config) SessionEngineForProject(workspace string) model.SessionEngine {
 		return c.SessionEngine
 	}
 	return model.EngineNative
+}
+
+func (c Config) ToolModeForProject(workspace string) model.ToolMode {
+	if pr := c.ProjectRuleFor(workspace); pr != nil && pr.ToolMode != "" {
+		return pr.ToolMode
+	}
+	if c.ToolMode != "" {
+		return c.ToolMode
+	}
+	return model.ToolModeNative
 }
 
 func (c Config) ProjectPaths() []string {

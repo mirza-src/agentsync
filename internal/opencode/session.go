@@ -111,12 +111,21 @@ type assistantData struct {
 	Tokens    map[string]any   `json:"tokens,omitempty"`
 }
 
+type toolState struct {
+	Status  string         `json:"status"`
+	Input   map[string]any `json:"input,omitempty"`
+	Content []contentPart  `json:"content,omitempty"`
+}
+
 type contentPart struct {
-	Type  string          `json:"type"`
-	Text  string          `json:"text,omitempty"`
-	Name  string          `json:"name,omitempty"`
-	Tool  string          `json:"tool,omitempty"`
-	Input json.RawMessage `json:"input,omitempty"`
+	Type     string          `json:"type"`
+	ID       string          `json:"id,omitempty"`
+	Text     string          `json:"text,omitempty"`
+	Name     string          `json:"name,omitempty"`
+	Tool     string          `json:"tool,omitempty"`
+	Executed *bool           `json:"executed,omitempty"`
+	Input    json.RawMessage `json:"input,omitempty"`
+	State    *toolState      `json:"state,omitempty"`
 }
 
 func DBPath(dataDir string) string {
@@ -226,7 +235,8 @@ func parseMessage(id, msgType string, seq int, tsMs int64, raw string) (model.Tu
 		if err := json.Unmarshal([]byte(raw), &a); err != nil {
 			return model.Turn{}, false
 		}
-		var textParts, toolSummaries []string
+		var textParts []string
+		var toolCalls []model.ToolCall
 		var thinking string
 		for _, p := range a.Content {
 			switch p.Type {
@@ -243,23 +253,37 @@ func parseMessage(id, msgType string, seq int, tsMs int64, raw string) (model.Tu
 				if name == "" {
 					name = p.Tool
 				}
-				if name == "" {
-					name = "tool"
+				var args map[string]any
+				if p.State != nil && len(p.State.Input) > 0 {
+					args = p.State.Input
+				} else if len(p.Input) > 0 {
+					_ = json.Unmarshal(p.Input, &args)
 				}
-				toolSummaries = append(toolSummaries, fmt.Sprintf("[tool: %s]", name))
+				if tc, ok := model.NormalizeToolCall(p.ID, name, args); ok {
+					if p.State != nil && len(p.State.Content) > 0 {
+						var resParts []string
+						for _, rc := range p.State.Content {
+							if s := strings.TrimSpace(rc.Text); s != "" {
+								resParts = append(resParts, s)
+							}
+						}
+						tc.Result = strings.Join(resParts, "\n")
+					}
+					toolCalls = append(toolCalls, tc)
+				}
 			}
 		}
-		if len(textParts) == 0 && len(toolSummaries) == 0 {
+		if len(textParts) == 0 && len(toolCalls) == 0 {
 			return model.Turn{}, false
 		}
 		return model.Turn{
-			ID:            id,
-			Role:          model.RoleAssistant,
-			Content:       strings.Join(textParts, "\n\n"),
-			Thinking:      thinking,
-			ToolSummaries: toolSummaries,
-			Timestamp:     ts,
-			SourceIndex:   seq,
+			ID:          id,
+			Role:        model.RoleAssistant,
+			Content:     strings.Join(textParts, "\n\n"),
+			Thinking:    thinking,
+			ToolCalls:   toolCalls,
+			Timestamp:   ts,
+			SourceIndex: seq,
 		}, true
 	}
 	return model.Turn{}, false
@@ -465,9 +489,6 @@ func CreateOrAppendSession(dataDir, workspace, sessionID, title string, turns []
 
 	for _, t := range turns {
 		text := t.RenderedText()
-		if strings.TrimSpace(text) == "" {
-			continue
-		}
 		tsMs := nowMs
 		if !t.Timestamp.IsZero() {
 			tsMs = t.Timestamp.UTC().UnixMilli()
@@ -477,6 +498,9 @@ func CreateOrAppendSession(dataDir, workspace, sessionID, title string, turns []
 		var msgType string
 		var dataBytes []byte
 		if t.Role == model.RoleUser {
+			if text == "" {
+				continue
+			}
 			msgType = "user"
 			dataBytes, _ = json.Marshal(userData{
 				Time:   timeInfo{Created: tsMs},
@@ -485,14 +509,43 @@ func CreateOrAppendSession(dataDir, workspace, sessionID, title string, turns []
 				Agents: []any{},
 			})
 		} else {
+			var parts []contentPart
+			if text != "" {
+				parts = append(parts, contentPart{Type: "text", Text: text})
+			}
+			for _, tc := range t.ToolCalls {
+				toolName, toolInput := tc.ToOpenCode()
+				if toolName == "" {
+					continue
+				}
+				callID := tc.ID
+				if callID == "" {
+					callID = "call_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:20]
+				}
+				executed := false
+				parts = append(parts, contentPart{
+					Type:     "tool",
+					ID:       callID,
+					Name:     toolName,
+					Executed: &executed,
+					State: &toolState{
+						Status: "completed",
+						Input:  toolInput,
+						Content: []contentPart{
+							{Type: "text", Text: tc.ResultText()},
+						},
+					},
+				})
+			}
+			if len(parts) == 0 {
+				continue
+			}
 			msgType = "assistant"
 			dataBytes, _ = json.Marshal(assistantData{
-				Time:  timeInfo{Created: tsMs, Streamed: tsMs, Completed: tsMs},
-				Agent: "build",
-				Model: map[string]any{"id": "agentsync", "providerID": "agentsync", "variant": "default"},
-				Content: []contentPart{
-					{Type: "text", Text: text},
-				},
+				Time:      timeInfo{Created: tsMs, Streamed: tsMs, Completed: tsMs},
+				Agent:     "build",
+				Model:     map[string]any{"id": "agentsync", "providerID": "agentsync", "variant": "default"},
+				Content:   parts,
 				Finish:    "stop",
 				RawFinish: "end_turn",
 				Cost:      0,

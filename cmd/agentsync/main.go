@@ -145,6 +145,7 @@ func cmdSync(cfgPath string, args []string) error {
 	biLong := fs.Bool("bidirectional", false, "Make --from/--to bidirectional")
 	mode := fs.String("mode", "", "Skills/memories sync mode: copy (default) or symlink")
 	engine := fs.String("engine", "", "Session engine: native (SQLite+protobuf) or hooks")
+	tools := fs.String("tools", "", "Tool call sync mode: native (default) or none (prose-only)")
 	incSessions := fs.Bool("sessions", false, "Include sessions (combinable with --skills and --memories; defaults to config when none set)")
 	incSession := fs.Bool("session", false, "Alias for --sessions")
 	incSkills := fs.Bool("skills", false, "Include skills (combinable with --sessions and --memories; defaults to config when none set)")
@@ -187,6 +188,13 @@ func cmdSync(cfgPath string, args []string) error {
 			return err
 		}
 	}
+	toolMode := cfg.ToolMode
+	if *tools != "" {
+		toolMode, err = model.ParseToolMode(*tools)
+		if err != nil {
+			return err
+		}
+	}
 
 	wantSessions := *incSessions || *incSession
 	wantSkills := *incSkills || *incSkill
@@ -211,6 +219,7 @@ func cmdSync(cfgPath string, args []string) error {
 		Rules:         rules,
 		AssetMode:     assetMode,
 		SessionEngine: sessEngine,
+		ToolMode:      toolMode,
 		ProjectFilter: *project,
 		DryRun:        *dryRun,
 		Log:           logFn,
@@ -259,6 +268,7 @@ func cmdDaemon(cfgPath string, args []string) error {
 	biLong := fs.Bool("bidirectional", false, "Make --from/--to bidirectional")
 	mode := fs.String("mode", "", "Skills/memories sync mode: copy or symlink")
 	engine := fs.String("engine", "", "Session engine: native or hooks")
+	tools := fs.String("tools", "", "Tool call sync mode: native (default) or none (prose-only)")
 	incSessions := fs.Bool("sessions", false, "Include sessions (combinable with --skills and --memories; defaults to config when none set)")
 	incSession := fs.Bool("session", false, "Alias for --sessions")
 	incSkills := fs.Bool("skills", false, "Include skills (combinable with --sessions and --memories; defaults to config when none set)")
@@ -301,6 +311,13 @@ func cmdDaemon(cfgPath string, args []string) error {
 			return err
 		}
 	}
+	toolMode := cfg.ToolMode
+	if *tools != "" {
+		toolMode, err = model.ParseToolMode(*tools)
+		if err != nil {
+			return err
+		}
+	}
 
 	wantSessions := *incSessions || *incSession
 	wantSkills := *incSkills || *incSkill
@@ -320,6 +337,7 @@ func cmdDaemon(cfgPath string, args []string) error {
 		Rules:         rules,
 		AssetMode:     assetMode,
 		SessionEngine: sessEngine,
+		ToolMode:      toolMode,
 		Interval:      *interval,
 		SyncSessions:  doSessions,
 		SyncSkills:    doSkills,
@@ -632,6 +650,7 @@ func cmdStatus(cfgPath string) error {
 		fmt.Printf("Global rules:      %s\n", strings.Join(cfg.GlobalRules, ", "))
 	}
 	fmt.Printf("Engine:            %s\n", cfg.SessionEngine)
+	fmt.Printf("Tool mode:         %s\n", cfg.ToolMode)
 	fmt.Printf("Asset mode:        %s (skills=%v, memories=%v, preserveSymlinks=%v)\n", cfg.AssetMode, cfg.SyncSkills, cfg.SyncMemories, cfg.PreserveSymlinks)
 	if cfg.AllProjects {
 		fmt.Printf("Projects:          ALL (%d rule override(s))\n", len(cfg.Projects))
