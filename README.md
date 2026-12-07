@@ -60,7 +60,8 @@ Stored at `~/.config/agentsync/config.json` (run `agentsync config init` or `age
   "assetMode": "copy",
   "sessionEngine": "native",
   "intervalSeconds": 30,
-  "backupBeforeWrite": true
+  "backupBeforeWrite": true,
+  "preserveSymlinks": true
 }
 ```
 
@@ -85,11 +86,7 @@ Home Manager module (`homeManagerModules.default`):
 programs.agentsync = {
   enable = true;
   daemon.enable = true;
-  settings = {
-    direction = "both";
-    allProjects = true;
-    assetMode = "copy";
-    sessionEngine = "native";
-  };
+  hooks.enable = true;   # declaratively manages ~/.gemini/config/hooks.json
+  manageConfig = false;  # keep ~/.config/agentsync/config.json writable for TUI picker
 };
 ```

@@ -1,6 +1,8 @@
 # Home Manager module for agentsync.
 #
-#   programs.agentsync.enable        CLI and config file
+#   programs.agentsync.enable        CLI package
+#   programs.agentsync.manageConfig  manage ~/.config/agentsync/config.json via Nix (default false so TUI picker can edit it)
+#   programs.agentsync.hooks.enable  declaratively manage ~/.gemini/config/hooks.json (default true)
 #   programs.agentsync.daemon.enable background sync daemon (systemd user service)
 self:
 {
@@ -30,6 +32,16 @@ in
       description = "The agentsync package.";
     };
 
+    manageConfig = mkOption {
+      type = types.bool;
+      default = false;
+      description = ''
+        Whether Home Manager should manage ~/.config/agentsync/config.json as a
+        read-only Nix symlink. Defaults to false so `agentsync projects` can edit
+        the config file interactively.
+      '';
+    };
+
     settings = mkOption {
       inherit (json) type;
       default = { };
@@ -42,12 +54,26 @@ in
         syncMemories = true;
         assetMode = "copy";
         sessionEngine = "native";
+        preserveSymlinks = true;
         intervalSeconds = 30;
       };
       description = ''
-        agentsync's config.json (see internal/config/config.go for every
-        field and its default).
+        agentsync's config.json (used when manageConfig = true; see
+        internal/config/config.go for every field and its default).
       '';
+    };
+
+    hooks = {
+      enable = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Declaratively manage ~/.gemini/config/hooks.json with agentsync lifecycle hooks.";
+      };
+      extraHooks = mkOption {
+        inherit (json) type;
+        default = { };
+        description = "Additional named hook groups merged into ~/.gemini/config/hooks.json.";
+      };
     };
 
     daemon = {
@@ -74,8 +100,43 @@ in
     lib.mkMerge [
       {
         home.packages = [ cfg.package ];
-        xdg.configFile."agentsync/config.json".source = json.generate "agentsync-config.json" cfg.settings;
       }
+
+      (mkIf cfg.manageConfig {
+        xdg.configFile."agentsync/config.json".source = json.generate "agentsync-config.json" cfg.settings;
+      })
+
+      (mkIf cfg.hooks.enable {
+        home.file.".gemini/config/hooks.json".source = json.generate "agy-hooks.json" (
+          cfg.hooks.extraHooks
+          // {
+            agentsync = {
+              enabled = true;
+              SessionStart = [
+                {
+                  type = "command";
+                  command = "${exe} hook session-start";
+                  timeout = 15;
+                }
+              ];
+              PreInvocation = [
+                {
+                  type = "command";
+                  command = "${exe} hook pre-invocation";
+                  timeout = 15;
+                }
+              ];
+              Stop = [
+                {
+                  type = "command";
+                  command = "${exe} hook stop";
+                  timeout = 20;
+                }
+              ];
+            };
+          }
+        );
+      })
 
       (mkIf cfg.daemon.enable {
         systemd.user.services.agentsync = {
