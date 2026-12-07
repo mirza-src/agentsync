@@ -1,0 +1,186 @@
+package syncer
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/mirza-src/agentsync/internal/agy"
+	"github.com/mirza-src/agentsync/internal/claude"
+	"github.com/mirza-src/agentsync/internal/config"
+	"github.com/mirza-src/agentsync/internal/model"
+	"github.com/mirza-src/agentsync/internal/provider"
+	"github.com/mirza-src/agentsync/internal/state"
+)
+
+func setupTestEnv(t *testing.T) (config.Config, *provider.Registry, *state.Store, string) {
+	t.Helper()
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "proj")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.ClaudeDir = filepath.Join(tmp, "claude")
+	cfg.AgyDir = filepath.Join(tmp, "agy")
+	cfg.AgyConfigDir = filepath.Join(tmp, "agy-cfg")
+	cfg.StateDir = filepath.Join(tmp, "state")
+
+	reg := provider.DefaultRegistry(cfg)
+	st, err := state.Open(cfg.StateDir)
+	if err != nil {
+		t.Fatalf("open state: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return cfg, reg, st, ws
+}
+
+func TestBidirectionalSessionSyncAndIdempotency(t *testing.T) {
+	cfg, reg, st, ws := setupTestEnv(t)
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// 1. Create a Claude session.
+	leaf, _, err := claude.CreateOrAppendSession(cfg.ClaudeDir, ws, "c-1", "Sync Test", []model.Turn{
+		{Role: model.RoleUser, Content: "initial question", Timestamp: now},
+		{Role: model.RoleAssistant, Content: "initial answer", Timestamp: now.Add(time.Second)},
+	}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Sync -> creates agy session.
+	s1, err := SyncSessions(cfg, reg, st, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s1.SessionsCreatedAgy != 1 || s1.SessionsCreatedClaude != 0 {
+		t.Fatalf("unexpected first sync stats: %+v", s1)
+	}
+
+	// Re-sync -> idempotent (0 changes).
+	s2, err := SyncSessions(cfg, reg, st, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s2.SessionsCreatedAgy != 0 || s2.SessionsUpdatedAgy != 0 || s2.SessionsCreatedClaude != 0 || s2.SessionsUpdatedClaude != 0 {
+		t.Fatalf("expected idempotent re-sync, got %+v", s2)
+	}
+
+	// 2. Continue on agy side (+2 turns).
+	link, err := st.GetLinkByClaudeID("c-1")
+	if err != nil || link == nil {
+		t.Fatalf("expected link for c-1")
+	}
+	agyID := link.IDFor(model.SourceAgy)
+	if _, _, err := agy.CreateOrAppendSession(cfg.AgyDir, ws, agyID, "Sync Test", []model.Turn{
+		{Role: model.RoleUser, Content: "continued in agy", Timestamp: now.Add(2 * time.Second)},
+		{Role: model.RoleAssistant, Content: "agy response", Timestamp: now.Add(3 * time.Second)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	s3, err := SyncSessions(cfg, reg, st, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s3.SessionsUpdatedClaude != 1 {
+		t.Fatalf("expected 1 claude update, got %+v", s3)
+	}
+
+	cs, err := claude.FindSession(cfg.ClaudeDir, "c-1")
+	if err != nil || len(cs.Turns) != 4 {
+		t.Fatalf("expected 4 turns in claude after agy->claude delta, got %d (err=%v)", len(cs.Turns), err)
+	}
+
+	// 3. Continue back on Claude side (+1 turn).
+	_, _, err = claude.CreateOrAppendSession(cfg.ClaudeDir, ws, "c-1", "", []model.Turn{
+		{Role: model.RoleUser, Content: "back in claude", Timestamp: now.Add(4 * time.Second)},
+	}, leaf)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s4, err := SyncSessions(cfg, reg, st, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s4.SessionsUpdatedAgy != 1 {
+		t.Fatalf("expected 1 agy update, got %+v", s4)
+	}
+
+	as, err := agy.ReadSession(cfg.AgyDir, agyID)
+	if err != nil || len(as.Turns) != 5 {
+		t.Fatalf("expected 5 turns in agy after round-trip, got %d (err=%v)", len(as.Turns), err)
+	}
+}
+
+func TestSkillsAndMemoriesCopyAndSymlink(t *testing.T) {
+	cfg, reg, st, ws := setupTestEnv(t)
+
+	// Create a Claude global skill and project memory.
+	skillDir := filepath.Join(cfg.ClaudeDir, "skills", "my-skill")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: my-skill\n---\nhello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	memDir := claude.MemoryDir(cfg.ClaudeDir, ws)
+	if err := os.MkdirAll(memDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(memDir, "MEMORY.md"), []byte("- [Style](style.md)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(memDir, "style.md"), []byte("keep commits short\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Copy mode sync.
+	skCount, errs := SyncSkills(cfg, reg, st, Options{AssetMode: model.AssetModeCopy})
+	if len(errs) > 0 || skCount != 1 {
+		t.Fatalf("skills copy sync: count=%d errs=%v", skCount, errs)
+	}
+	agySkill := filepath.Join(cfg.AgyConfigDir, "skills", "my-skill", "SKILL.md")
+	if _, err := os.Stat(agySkill); err != nil {
+		t.Fatalf("expected agy skill copied at %s: %v", agySkill, err)
+	}
+
+	memCount, errs := SyncMemories(cfg, reg, st, Options{AssetMode: model.AssetModeCopy, ProjectFilter: ws})
+	if len(errs) > 0 || memCount != 2 {
+		t.Fatalf("memory copy sync: count=%d errs=%v", memCount, errs)
+	}
+
+	// Modify memory on agy side -> syncs back to Claude.
+	agyStyle := filepath.Join(cfg.AgyConfigDir, "memory", claude.EncodeProjectPath(ws), "style.md")
+	if err := os.WriteFile(agyStyle, []byte("keep commits short and atomic\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	memCount2, errs := SyncMemories(cfg, reg, st, Options{AssetMode: model.AssetModeCopy, ProjectFilter: ws})
+	if len(errs) > 0 || memCount2 != 1 {
+		t.Fatalf("memory reverse sync: count=%d errs=%v", memCount2, errs)
+	}
+	got, _ := os.ReadFile(filepath.Join(memDir, "style.md"))
+	if string(got) != "keep commits short and atomic\n" {
+		t.Fatalf("expected updated claude memory, got %q", string(got))
+	}
+
+	// Symlink mode for a new skill on agy -> links into Claude.
+	agySkill2 := filepath.Join(cfg.AgyConfigDir, "skills", "agy-only")
+	if err := os.MkdirAll(agySkill2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agySkill2, "SKILL.md"), []byte("agy skill"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	skLink, errs := SyncSkills(cfg, reg, st, Options{AssetMode: model.AssetModeSymlink})
+	if len(errs) > 0 || skLink != 1 {
+		t.Fatalf("skills symlink sync: count=%d errs=%v", skLink, errs)
+	}
+	fi, err := os.Lstat(filepath.Join(cfg.ClaudeDir, "skills", "agy-only"))
+	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected symlink in claude skills dir, got fi=%v err=%v", fi, err)
+	}
+}
