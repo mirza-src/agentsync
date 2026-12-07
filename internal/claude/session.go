@@ -311,6 +311,161 @@ func sanitizeToolUseID(raw string) string {
 	return "toolu_as_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:20]
 }
 
+// buildClaudeToolUseResult constructs Claude Code's native toolUseResult metadata object
+// so its TUI renders collapsed line counts (Read), colored diffs (Edit), Write summaries,
+// and Bash stdout previews identically to native sessions.
+func buildClaudeToolUseResult(toolName string, input map[string]any, resultText string) map[string]any {
+	strArg := func(k string) string {
+		if v, ok := input[k]; ok {
+			if s, ok := v.(string); ok {
+				return s
+			}
+		}
+		return ""
+	}
+	intArg := func(k string, def int) int {
+		if v, ok := input[k]; ok {
+			switch n := v.(type) {
+			case int:
+				return n
+			case int64:
+				return int(n)
+			case float64:
+				return int(n)
+			}
+		}
+		return def
+	}
+
+	switch toolName {
+	case "Bash":
+		stdout := cleanBashOutput(resultText)
+		return map[string]any{
+			"stdout":           stdout,
+			"stderr":           "",
+			"interrupted":      false,
+			"isImage":          false,
+			"noOutputExpected": strings.TrimSpace(stdout) == "",
+		}
+
+	case "Read":
+		fp := strArg("file_path")
+		content := cleanReadOutput(resultText)
+		startLine := intArg("offset", 1)
+		if startLine < 1 {
+			startLine = 1
+		}
+		numLines := 0
+		if content != "" {
+			numLines = strings.Count(content, "\n") + 1
+		}
+		totalLines := startLine + numLines - 1
+		if totalLines < numLines {
+			totalLines = numLines
+		}
+		return map[string]any{
+			"type": "text",
+			"file": map[string]any{
+				"filePath":   fp,
+				"content":    content,
+				"numLines":   numLines,
+				"startLine":  startLine,
+				"totalLines": totalLines,
+			},
+		}
+
+	case "Edit":
+		fp := strArg("file_path")
+		oldStr := strArg("old_string")
+		newStr := strArg("new_string")
+		return map[string]any{
+			"filePath":        fp,
+			"oldString":       oldStr,
+			"newString":       newStr,
+			"structuredPatch": buildStructuredPatch(oldStr, newStr),
+			"userModified":    false,
+			"replaceAll":      false,
+		}
+
+	case "Write":
+		fp := strArg("file_path")
+		content := strArg("content")
+		return map[string]any{
+			"type":     "create",
+			"filePath": fp,
+			"content":  content,
+		}
+	}
+	return nil
+}
+
+func cleanBashOutput(s string) string {
+	s = strings.TrimSpace(s)
+	if idx := strings.Index(s, "Command output:\n"); idx >= 0 {
+		return strings.TrimSpace(s[idx+len("Command output:\n"):])
+	}
+	return s
+}
+
+func cleanReadOutput(s string) string {
+	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "Showing lines ") {
+		if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+			return s[idx+1:]
+		}
+	}
+	return s
+}
+
+func buildStructuredPatch(oldStr, newStr string) []map[string]any {
+	if oldStr == "" && newStr == "" {
+		return []map[string]any{}
+	}
+	oldLines := splitNonEmptyLines(oldStr)
+	newLines := splitNonEmptyLines(newStr)
+
+	// Find common leading and trailing context lines so diffs show clean +/- hunks.
+	lead := 0
+	for lead < len(oldLines) && lead < len(newLines) && oldLines[lead] == newLines[lead] {
+		lead++
+	}
+	trail := 0
+	for trail < len(oldLines)-lead && trail < len(newLines)-lead &&
+		oldLines[len(oldLines)-1-trail] == newLines[len(newLines)-1-trail] {
+		trail++
+	}
+
+	var diffLines []string
+	for i := 0; i < lead; i++ {
+		diffLines = append(diffLines, " "+oldLines[i])
+	}
+	for i := lead; i < len(oldLines)-trail; i++ {
+		diffLines = append(diffLines, "-"+oldLines[i])
+	}
+	for i := lead; i < len(newLines)-trail; i++ {
+		diffLines = append(diffLines, "+"+newLines[i])
+	}
+	for i := len(oldLines) - trail; i < len(oldLines); i++ {
+		diffLines = append(diffLines, " "+oldLines[i])
+	}
+	return []map[string]any{
+		{
+			"oldStart": 1,
+			"oldLines": len(oldLines),
+			"newStart": 1,
+			"newLines": len(newLines),
+			"lines":    diffLines,
+		},
+	}
+}
+
+func splitNonEmptyLines(s string) []string {
+	if s == "" {
+		return nil
+	}
+	return strings.Split(strings.TrimSuffix(s, "\n"), "\n")
+}
+
 func summarizeTitle(s string) string {
 	s = strings.TrimSpace(s)
 	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
@@ -615,7 +770,11 @@ func CreateOrAppendSession(claudeDir, workspace, sessionID, title string, turns 
 				"text": text,
 			})
 		}
-		var toolResults []map[string]any
+		type pendingToolResult struct {
+			block  map[string]any
+			uiMeta map[string]any
+		}
+		var toolResults []pendingToolResult
 		for _, tc := range t.ToolCalls {
 			toolName, toolInput := tc.ToClaude()
 			if toolName == "" {
@@ -632,10 +791,14 @@ func CreateOrAppendSession(claudeDir, workspace, sessionID, title string, turns 
 				"name":  toolName,
 				"input": toolInput,
 			})
-			toolResults = append(toolResults, map[string]any{
-				"type":        "tool_result",
-				"tool_use_id": callID,
-				"content":     tc.ResultText(),
+			resText := tc.ResultText()
+			toolResults = append(toolResults, pendingToolResult{
+				block: map[string]any{
+					"type":        "tool_result",
+					"tool_use_id": callID,
+					"content":     resText,
+				},
+				uiMeta: buildClaudeToolUseResult(toolName, toolInput, resText),
 			})
 		}
 		if len(blocks) == 0 {
@@ -680,26 +843,31 @@ func CreateOrAppendSession(claudeDir, workspace, sessionID, title string, turns 
 		buf.WriteByte('\n')
 		prev = entryUUID
 
-		// Anthropic's API requires every tool_use block to be immediately followed
-		// by a matching user tool_result record.
-		if len(toolResults) > 0 {
+		// Emit one user tool_result record per tool_use (chained via parentUuid) with
+		// Claude Code's native toolUseResult + sourceToolAssistantUUID metadata so the
+		// TUI renders Read line counts, colored Edit diffs, Write summaries, and Bash previews.
+		for ri, tr := range toolResults {
 			resUUID := uuid.NewString()
 			p := prev
 			resRec := map[string]any{
-				"parentUuid":  &p,
-				"isSidechain": false,
-				"type":        "user",
+				"parentUuid":              &p,
+				"isSidechain":             false,
+				"type":                    "user",
+				"sourceToolAssistantUUID": entryUUID,
 				"message": map[string]any{
 					"role":    "user",
-					"content": toolResults,
+					"content": []map[string]any{tr.block},
 				},
 				"uuid":       resUUID,
-				"timestamp":  ts.Add(time.Millisecond).UTC().Format(time.RFC3339Nano),
+				"timestamp":  ts.Add(time.Duration(ri+1) * time.Millisecond).UTC().Format(time.RFC3339Nano),
 				"userType":   "external",
 				"entrypoint": "cli",
 				"cwd":        ws,
 				"sessionId":  sessionID,
 				"version":    "2.1.332",
+			}
+			if tr.uiMeta != nil {
+				resRec["toolUseResult"] = tr.uiMeta
 			}
 			rline, merr := json.Marshal(resRec)
 			if merr != nil {
