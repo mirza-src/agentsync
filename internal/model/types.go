@@ -119,12 +119,13 @@ type Session struct {
 }
 
 type ProjectInfo struct {
-	Path          string
-	ClaudeCount   int
-	AgyCount      int
-	HasMemory     bool
-	HasSkills     bool
-	LastModified  time.Time
+	Path         string
+	ClaudeCount  int
+	AgyCount     int
+	Counts       map[Source]int
+	HasMemory    bool
+	HasSkills    bool
+	LastModified time.Time
 }
 
 type SyncStats struct {
@@ -132,8 +133,34 @@ type SyncStats struct {
 	SessionsUpdatedAgy    int
 	SessionsCreatedClaude int
 	SessionsUpdatedClaude int
+	SessionsCreated       map[Source]int
+	SessionsUpdated       map[Source]int
 	SessionsSkipped       int
 	SkillsSynced          int
 	MemoriesSynced        int
 	Errors                []string
+}
+
+func (s *SyncStats) RecordCreated(dst Source) {
+	if s.SessionsCreated == nil {
+		s.SessionsCreated = make(map[Source]int)
+	}
+	s.SessionsCreated[dst]++
+	if dst == SourceAgy {
+		s.SessionsCreatedAgy++
+	} else if dst == SourceClaude {
+		s.SessionsCreatedClaude++
+	}
+}
+
+func (s *SyncStats) RecordUpdated(dst Source) {
+	if s.SessionsUpdated == nil {
+		s.SessionsUpdated = make(map[Source]int)
+	}
+	s.SessionsUpdated[dst]++
+	if dst == SourceAgy {
+		s.SessionsUpdatedAgy++
+	} else if dst == SourceClaude {
+		s.SessionsUpdatedClaude++
+	}
 }
