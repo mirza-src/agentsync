@@ -194,7 +194,7 @@ func syncDirectoryTreeCopy(
 	for rel := range allRel {
 		f1, ok1 := files1[rel]
 		f2, ok2 := files2[rel]
-		changed, err := syncSingleFileCopy(cfg, st, kind, scope, rel, p1, p2, filepath.Join(dir1, rel), filepath.Join(dir2, rel), ok1, ok2, f1, f2, a2b, b2a, opts)
+		changed, err := syncSingleFileCopy(cfg, st, kind, scope, rel, p1, p2, dir1, dir2, filepath.Join(dir1, rel), filepath.Join(dir2, rel), ok1, ok2, f1, f2, a2b, b2a, opts)
 		if err != nil {
 			errs = append(errs, err.Error())
 			continue
@@ -216,6 +216,7 @@ func syncSingleFileCopy(
 	st *state.Store,
 	kind, scope, rel string,
 	p1, p2 model.Source,
+	root1, root2 string,
 	path1, path2 string,
 	ok1, ok2 bool,
 	m1, m2 fileMeta,
@@ -227,15 +228,22 @@ func syncSingleFileCopy(
 		rec, _ = st.GetFileSync(kind, scope, rel, p1, p2)
 	}
 
-	copyFile := func(src, dst string, srcName, dstName model.Source) error {
+	copyFile := func(src, dst, dstRoot string, srcName, dstName model.Source) (bool, error) {
+		if cfg.PreserveSymlinks && isSymlinkInRoot(dstRoot, dst) {
+			opts.logf("[%s skip symlink %s %s->%s] %s (protected by preserveSymlinks)", kind, scope, srcName, dstName, dst)
+			return false, nil
+		}
 		opts.logf("[%s copy %s %s->%s] %s", kind, scope, srcName, dstName, rel)
 		if opts.DryRun {
-			return nil
+			return true, nil
 		}
 		if cfg.BackupBeforeWrite && st != nil {
 			_, _ = st.BackupFile(dst)
 		}
-		return atomicCopyWritable(src, dst)
+		if err := atomicCopyWritable(src, dst); err != nil {
+			return false, err
+		}
+		return true, nil
 	}
 
 	saveState := func(h1, h2 string, t1, t2 int64) {
@@ -261,7 +269,8 @@ func syncSingleFileCopy(
 		if !a2b {
 			return false, nil
 		}
-		if err := copyFile(path1, path2, p1, p2); err != nil {
+		wrote, err := copyFile(path1, path2, root2, p1, p2)
+		if err != nil || !wrote {
 			return false, err
 		}
 		saveState(m1.hash, m1.hash, m1.mtime, m1.mtime)
@@ -271,7 +280,8 @@ func syncSingleFileCopy(
 		if !b2a {
 			return false, nil
 		}
-		if err := copyFile(path2, path1, p2, p1); err != nil {
+		wrote, err := copyFile(path2, path1, root1, p2, p1)
+		if err != nil || !wrote {
 			return false, err
 		}
 		saveState(m2.hash, m2.hash, m2.mtime, m2.mtime)
@@ -289,14 +299,16 @@ func syncSingleFileCopy(
 		rightChanged := rec == nil || m2.hash != rec.RightHash
 
 		if leftChanged && !rightChanged && a2b {
-			if err := copyFile(path1, path2, p1, p2); err != nil {
+			wrote, err := copyFile(path1, path2, root2, p1, p2)
+			if err != nil || !wrote {
 				return false, err
 			}
 			saveState(m1.hash, m1.hash, m1.mtime, m1.mtime)
 			return true, nil
 		}
 		if rightChanged && !leftChanged && b2a {
-			if err := copyFile(path2, path1, p2, p1); err != nil {
+			wrote, err := copyFile(path2, path1, root1, p2, p1)
+			if err != nil || !wrote {
 				return false, err
 			}
 			saveState(m2.hash, m2.hash, m2.mtime, m2.mtime)
@@ -304,21 +316,24 @@ func syncSingleFileCopy(
 		}
 		// Both changed or first-time divergence: newer mtime wins if allowed.
 		if m1.mtime >= m2.mtime && a2b {
-			if err := copyFile(path1, path2, p1, p2); err != nil {
+			wrote, err := copyFile(path1, path2, root2, p1, p2)
+			if err != nil || !wrote {
 				return false, err
 			}
 			saveState(m1.hash, m1.hash, m1.mtime, m1.mtime)
 			return true, nil
 		}
 		if b2a {
-			if err := copyFile(path2, path1, p2, p1); err != nil {
+			wrote, err := copyFile(path2, path1, root1, p2, p1)
+			if err != nil || !wrote {
 				return false, err
 			}
 			saveState(m2.hash, m2.hash, m2.mtime, m2.mtime)
 			return true, nil
 		}
 		if a2b {
-			if err := copyFile(path1, path2, p1, p2); err != nil {
+			wrote, err := copyFile(path1, path2, root2, p1, p2)
+			if err != nil || !wrote {
 				return false, err
 			}
 			saveState(m1.hash, m1.hash, m1.mtime, m1.mtime)
@@ -326,6 +341,32 @@ func syncSingleFileCopy(
 		}
 	}
 	return false, nil
+}
+
+// isSymlinkInRoot reports whether target itself or any path component beneath root
+// (e.g. ~/.claude/skills/nix-managed-skill -> /nix/store/...) is a symlink.
+func isSymlinkInRoot(root, target string) bool {
+	if fi, err := os.Lstat(target); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return true
+	}
+	if root == "" {
+		return false
+	}
+	rel, err := filepath.Rel(root, target)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		return false
+	}
+	cur := root
+	for _, part := range strings.Split(filepath.ToSlash(rel), "/") {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		if fi, err := os.Lstat(cur); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func listFilesFollowingDirSymlinks(root string, skip func(string) bool) map[string]fileMeta {

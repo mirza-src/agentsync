@@ -173,7 +173,7 @@ func syncRulePair(cfg config.Config, st *state.Store, scope string, p1, p2 model
 	if !ok1 && !ok2 {
 		return 0, nil
 	}
-	changed, err := syncSingleFileCopy(cfg, st, "rule", scope, filepath.Base(f1)+"<->"+filepath.Base(f2), p1, p2, f1, f2, ok1, ok2, m1, m2, a2b, b2a, opts)
+	changed, err := syncSingleFileCopy(cfg, st, "rule", scope, filepath.Base(f1)+"<->"+filepath.Base(f2), p1, p2, filepath.Dir(f1), filepath.Dir(f2), f1, f2, ok1, ok2, m1, m2, a2b, b2a, opts)
 	if err != nil {
 		return 0, []string{err.Error()}
 	}

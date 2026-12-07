@@ -26,6 +26,7 @@ type Config struct {
 	SessionEngine     model.SessionEngine `json:"sessionEngine"`
 	IntervalSeconds   int                 `json:"intervalSeconds"`
 	BackupBeforeWrite bool                `json:"backupBeforeWrite"`
+	PreserveSymlinks  bool                `json:"preserveSymlinks"`
 }
 
 func DefaultPath() string {
@@ -61,6 +62,7 @@ func Default() Config {
 		SessionEngine:     model.EngineNative,
 		IntervalSeconds:   30,
 		BackupBeforeWrite: true,
+		PreserveSymlinks:  true,
 	}
 }
 

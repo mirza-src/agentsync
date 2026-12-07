@@ -130,6 +130,7 @@ func cmdSync(cfgPath string, args []string) error {
 	onlySkills := fs.Bool("skills", false, "Sync only skills")
 	onlyMemories := fs.Bool("memories", false, "Sync only memories")
 	project := fs.String("project", "", "Limit sync to a single project directory")
+	overwriteSymlinks := fs.Bool("overwrite-symlinks", false, "Allow copy mode to replace destination symlinks")
 	dryRun := fs.Bool("dry-run", false, "Preview actions without writing changes")
 	verbose := fs.Bool("verbose", false, "Print every synced item")
 	_ = fs.Parse(args)
@@ -139,6 +140,9 @@ func cmdSync(cfgPath string, args []string) error {
 		return err
 	}
 	defer st.Close()
+	if *overwriteSymlinks {
+		cfg.PreserveSymlinks = false
+	}
 
 	assetMode := cfg.AssetMode
 	if *mode != "" {

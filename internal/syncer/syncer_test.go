@@ -184,3 +184,47 @@ func TestSkillsAndMemoriesCopyAndSymlink(t *testing.T) {
 		t.Fatalf("expected symlink in claude skills dir, got fi=%v err=%v", fi, err)
 	}
 }
+
+func TestPreserveSymlinksProtectsExternalSymlinks(t *testing.T) {
+	cfg, reg, st, _ := setupTestEnv(t)
+
+	// Simulate a Nix-store / Home-Manager symlinked skill dir in Claude skills.
+	storeDir := filepath.Join(t.TempDir(), "nix-store-skill")
+	if err := os.MkdirAll(storeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(storeDir, "SKILL.md"), []byte("from nix store"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	claudeSkills := filepath.Join(cfg.ClaudeDir, "skills")
+	if err := os.MkdirAll(claudeSkills, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(claudeSkills, "hm-skill")
+	if err := os.Symlink(storeDir, linkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Copy out to agy succeeds.
+	n, errs := SyncSkills(cfg, reg, st, Options{AssetMode: model.AssetModeCopy})
+	if len(errs) > 0 || n != 1 {
+		t.Fatalf("expected 1 skill copied out, got n=%d errs=%v", n, errs)
+	}
+	agyFile := filepath.Join(cfg.AgyConfigDir, "skills", "hm-skill", "SKILL.md")
+	if data, err := os.ReadFile(agyFile); err != nil || string(data) != "from nix store" {
+		t.Fatalf("unexpected agy skill copy: %q err=%v", string(data), err)
+	}
+
+	// Edit agy copy -> reverse sync must NOT overwrite the Claude symlink when PreserveSymlinks is true.
+	if err := os.WriteFile(agyFile, []byte("edited in agy"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	n2, errs := SyncSkills(cfg, reg, st, Options{AssetMode: model.AssetModeCopy})
+	if len(errs) > 0 || n2 != 0 {
+		t.Fatalf("expected symlink protected (0 overwritten), got n=%d errs=%v", n2, errs)
+	}
+	fi, err := os.Lstat(linkPath)
+	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected Claude symlink preserved, got fi=%v err=%v", fi, err)
+	}
+}
