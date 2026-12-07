@@ -10,14 +10,14 @@ import (
 // ResolveRules parses one or more multi-agent sync rule expressions into deduplicated
 // ordered (source, destination) provider pairs.
 //
-// Supported rule syntax (case-insensitive, comma-separated items allowed in a single string):
-//   - "* <-> *" (or "both", "all")       : all registered agents sync bidirectionally
-//   - "* -> agy"                         : every other agent syncs into agy
-//   - "claude -> *"                      : claude syncs out to every other agent
-//   - "claude <-> agy"                   : bidirectional between claude and agy
-//   - "claude -> agy" / "claude-to-agy"  : one-way from claude to agy
-//   - "agy <- claude"                    : reverse arrow (same as claude -> agy)
-//   - "none" / "off"                     : disable syncing
+// Canonical rule grammar (case-insensitive):
+//   - "* <-> *" (or "all")     : full mesh across every registered agent
+//   - "* -> agy"               : every other agent syncs into agy
+//   - "claude -> *"            : claude syncs out to every other agent
+//   - "claude <-> agy"         : bidirectional between claude and agy
+//   - "claude+codex -> agy"    : multiple sources into one or more targets
+//   - "agy <- claude"          : reverse arrow (same as claude -> agy)
+//   - "none"                   : disable syncing
 func (r *Registry) ResolveRules(rules []string) ([][2]Provider, error) {
 	if len(rules) == 0 {
 		return r.ResolveRules([]string{"* <-> *"})
@@ -25,10 +25,8 @@ func (r *Registry) ResolveRules(rules []string) ([][2]Provider, error) {
 
 	var tokens []string
 	for _, raw := range rules {
-		for _, part := range strings.Split(raw, ",") {
-			if t := strings.TrimSpace(part); t != "" {
-				tokens = append(tokens, t)
-			}
+		if t := strings.TrimSpace(raw); t != "" {
+			tokens = append(tokens, t)
 		}
 	}
 	if len(tokens) == 0 {
@@ -77,17 +75,13 @@ func (r *Registry) ResolveRules(rules []string) ([][2]Provider, error) {
 		switch low {
 		case "none", "off", "disabled":
 			return nil, nil
-		case "both", "bi", "bidirectional", "all", "*":
+		case "all", "*":
 			for _, a := range r.All() {
 				for _, b := range r.All() {
 					addPair(a, b)
 				}
 			}
 			continue
-		case "c2a":
-			low = "claude -> agy"
-		case "a2c":
-			low = "agy -> claude"
 		}
 
 		switch {
@@ -149,27 +143,8 @@ func (r *Registry) ResolveRules(rules []string) ([][2]Provider, error) {
 				}
 			}
 
-		case strings.Contains(low, "-to-"):
-			parts := strings.Split(low, "-to-")
-			if len(parts) != 2 {
-				return nil, fmt.Errorf("invalid sync rule %q", tok)
-			}
-			srcs, err := expand(parts[0])
-			if err != nil {
-				return nil, fmt.Errorf("invalid sync rule %q: %w", tok, err)
-			}
-			dsts, err := expand(parts[1])
-			if err != nil {
-				return nil, fmt.Errorf("invalid sync rule %q: %w", tok, err)
-			}
-			for _, a := range srcs {
-				for _, b := range dsts {
-					addPair(a, b)
-				}
-			}
-
 		default:
-			return nil, fmt.Errorf("invalid sync rule %q (examples: \"* <-> *\", \"* -> agy\", \"claude <-> agy\", \"none\")", tok)
+			return nil, fmt.Errorf("invalid sync rule %q (examples: \"* <-> *\", \"all\", \"* -> agy\", \"claude <-> agy\", \"none\")", tok)
 		}
 	}
 
@@ -190,25 +165,37 @@ func (r *Registry) AllowsDirection(rules []string, src, dst model.Source) bool {
 	return false
 }
 
-// CommonRulePresets returns a clean cycle of rule presets tailored to the registered providers
-// (used by the interactive TUI picker).
-func (r *Registry) CommonRulePresets() [][]string {
-	presets := [][]string{
-		{"* <-> *"},
-	}
-	all := r.All()
-	// Add "* -> <agent>" for each registered agent (fan-in).
-	for _, p := range all {
-		presets = append(presets, []string{fmt.Sprintf("* -> %s", p.Name())})
-	}
-	// If more than 2 agents are registered, add pairwise bidirectional options.
-	if len(all) > 2 {
-		for i := 0; i < len(all); i++ {
-			for j := i + 1; j < len(all); j++ {
-				presets = append(presets, []string{fmt.Sprintf("%s <-> %s", all[i].Name(), all[j].Name())})
+// BuildRuleFromFlags builds an arrow rule expression from --from / --to / --bi CLI flags.
+func BuildRuleFromFlags(from, to string, bi bool) (string, error) {
+	normSide := func(s string) string {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return "*"
+		}
+		if strings.EqualFold(s, "all") || s == "*" {
+			return "*"
+		}
+		parts := strings.Split(s, ",")
+		var clean []string
+		for _, p := range parts {
+			if t := strings.TrimSpace(p); t != "" {
+				clean = append(clean, t)
 			}
 		}
+		return strings.Join(clean, "+")
 	}
-	presets = append(presets, []string{"none"})
-	return presets
+
+	if strings.TrimSpace(from) == "" && strings.TrimSpace(to) == "" {
+		if bi {
+			return "* <-> *", nil
+		}
+		return "", nil
+	}
+	lhs := normSide(from)
+	rhs := normSide(to)
+	op := "->"
+	if bi {
+		op = "<->"
+	}
+	return fmt.Sprintf("%s %s %s", lhs, op, rhs), nil
 }

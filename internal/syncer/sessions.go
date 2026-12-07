@@ -15,7 +15,7 @@ import (
 )
 
 type Options struct {
-	Direction     string // optional CLI override rule, e.g. "* -> agy", "both", "claude <-> agy"
+	Rules         []string // optional CLI override rules (repeatable --rule or --from/--to)
 	AssetMode     model.AssetMode
 	SessionEngine model.SessionEngine
 	ProjectFilter string // optional single project override
@@ -37,8 +37,8 @@ func rulesForWorkspace(cfg config.Config, opts Options, workspace string) ([]str
 		if filepath.Clean(workspace) != filepath.Clean(opts.ProjectFilter) {
 			return nil, false
 		}
-		if opts.Direction != "" {
-			return []string{opts.Direction}, true
+		if len(opts.Rules) > 0 {
+			return opts.Rules, true
 		}
 		rules, enabled := cfg.RulesForProject(workspace)
 		if !enabled {
@@ -50,15 +50,15 @@ func rulesForWorkspace(cfg config.Config, opts Options, workspace string) ([]str
 	if !enabled {
 		return nil, false
 	}
-	if opts.Direction != "" {
-		return []string{opts.Direction}, true
+	if len(opts.Rules) > 0 {
+		return opts.Rules, true
 	}
 	return rules, true
 }
 
 func globalRules(cfg config.Config, opts Options) []string {
-	if opts.Direction != "" {
-		return []string{opts.Direction}
+	if len(opts.Rules) > 0 {
+		return opts.Rules
 	}
 	return cfg.EffectiveGlobalRules()
 }
@@ -86,8 +86,8 @@ func SyncSessions(cfg config.Config, reg *provider.Registry, st *state.Store, op
 	var stats model.SyncStats
 
 	// Validate explicit CLI rule override upfront so invalid syntax errors immediately.
-	if opts.Direction != "" {
-		if _, err := reg.ResolveRules([]string{opts.Direction}); err != nil {
+	if len(opts.Rules) > 0 {
+		if _, err := reg.ResolveRules(opts.Rules); err != nil {
 			return stats, err
 		}
 	}

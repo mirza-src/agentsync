@@ -35,7 +35,7 @@ type Status struct {
 
 type RunOptions struct {
 	ConfigPath    string
-	Direction     string
+	Rules         []string
 	AssetMode     model.AssetMode
 	SessionEngine model.SessionEngine
 	Interval      time.Duration
@@ -107,8 +107,8 @@ func Run(ctx context.Context, cfg config.Config, reg *provider.Registry, st *sta
 	interval := effectiveInterval(cfg)
 
 	effectiveRuleLabel := func(c config.Config) string {
-		if opts.Direction != "" {
-			return opts.Direction
+		if len(opts.Rules) > 0 {
+			return strings.Join(opts.Rules, ", ")
 		}
 		return strings.Join(c.DefaultRules, ", ")
 	}
@@ -146,7 +146,7 @@ func Run(ctx context.Context, cfg config.Config, reg *provider.Registry, st *sta
 
 	runCycle := func(reason string) {
 		syncOpts := syncer.Options{
-			Direction:     opts.Direction,
+			Rules:         opts.Rules,
 			AssetMode:     effectiveMode(cfg),
 			SessionEngine: effectiveEngine(cfg),
 			Log:           logf,

@@ -70,6 +70,10 @@ func main() {
 		err = cmdHookHandle(cfgPath, subArgs)
 	case "config":
 		err = cmdConfig(cfgPath, subArgs)
+	case "completion":
+		cfg, _ := config.Load(cfgPath)
+		reg := provider.DefaultRegistry(cfg)
+		err = cmdCompletion(reg.NameStrings(), subArgs)
 	case "version", "--version", "-v":
 		fmt.Printf("agentsync %s\n", version)
 	case "help", "-h", "--help":
@@ -93,15 +97,16 @@ Usage:
   agentsync [--config PATH] <command> [flags]
 
 Commands:
-  sync       Run a one-shot sync (sessions, skills, memories) in any direction
-  daemon     Run background watcher + periodic sync daemon (alias: serve)
-  projects   Configure synced projects via interactive hierarchical directory picker (alias: pick)
-  move       Move a session (or linked pair) to another project directory (alias: mv)
-  list       List discovered sessions across registered agents (alias: ls)
-  status     Show sync config, counts, hooks, and daemon status
-  hooks      Install, uninstall, or check Antigravity lifecycle hooks
-  config     Show or initialize config file
-  version    Print version
+  sync        Run a one-shot sync (sessions, skills, memories) with custom or configured rules
+  daemon      Run background watcher + periodic sync daemon (alias: serve)
+  projects    Configure synced projects and rules via hierarchical TUI picker (alias: pick)
+  move        Move a session (or linked pair) to another project directory (alias: mv)
+  list        List discovered sessions across registered agents (alias: ls)
+  status      Show sync config, counts, hooks, and daemon status
+  hooks       Install, uninstall, or check Antigravity lifecycle hooks
+  config      Show or initialize config file
+  completion  Generate shell completion script (bash, zsh, fish)
+  version     Print version
 
 Run 'agentsync <command> --help' for command-specific flags.
 `)
@@ -120,15 +125,32 @@ func loadRuntime(cfgPath string) (config.Config, *provider.Registry, *state.Stor
 	return cfg, reg, st, nil
 }
 
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string { return strings.Join(*s, ", ") }
+func (s *stringSliceFlag) Set(v string) error {
+	if t := strings.TrimSpace(v); t != "" {
+		*s = append(*s, t)
+	}
+	return nil
+}
+
 func cmdSync(cfgPath string, args []string) error {
 	fs := flag.NewFlagSet("sync", flag.ExitOnError)
-	direction := fs.String("direction", "", "Sync direction: both, claude-to-agy, agy-to-claude, or <src>-to-<dst>")
+	var rulesFlag stringSliceFlag
+	fs.Var(&rulesFlag, "rule", `Sync rule expression, repeatable (e.g. --rule "* -> agy" --rule "claude <-> agy")`)
+	fromAgents := fs.String("from", "", "Source agent(s) (comma-separated or 'all', paired with --to)")
+	toAgents := fs.String("to", "", "Destination agent(s) (comma-separated or 'all', paired with --from)")
+	biShort := fs.Bool("bi", false, "Make --from/--to bidirectional (alias for --bidirectional)")
+	biLong := fs.Bool("bidirectional", false, "Make --from/--to bidirectional")
 	mode := fs.String("mode", "", "Skills/memories sync mode: copy (default) or symlink")
 	engine := fs.String("engine", "", "Session engine: native (SQLite+protobuf) or hooks")
-	viaHooks := fs.Bool("via-hooks", false, "Use hook-based fallback engine for sessions")
-	onlySessions := fs.Bool("sessions", false, "Sync only sessions")
-	onlySkills := fs.Bool("skills", false, "Sync only skills")
-	onlyMemories := fs.Bool("memories", false, "Sync only memories")
+	incSessions := fs.Bool("sessions", false, "Include sessions (combinable with --skills and --memories; defaults to config when none set)")
+	incSession := fs.Bool("session", false, "Alias for --sessions")
+	incSkills := fs.Bool("skills", false, "Include skills (combinable with --sessions and --memories; defaults to config when none set)")
+	incSkill := fs.Bool("skill", false, "Alias for --skills")
+	incMemories := fs.Bool("memories", false, "Include memories (combinable with --sessions and --skills; defaults to config when none set)")
+	incMemory := fs.Bool("memory", false, "Alias for --memories")
 	project := fs.String("project", "", "Limit sync to a single project directory")
 	overwriteSymlinks := fs.Bool("overwrite-symlinks", false, "Allow copy mode to replace destination symlinks")
 	dryRun := fs.Bool("dry-run", false, "Preview actions without writing changes")
@@ -144,6 +166,13 @@ func cmdSync(cfgPath string, args []string) error {
 		cfg.PreserveSymlinks = false
 	}
 
+	rules := append([]string(nil), rulesFlag...)
+	if built, err := provider.BuildRuleFromFlags(*fromAgents, *toAgents, *biShort || *biLong); err != nil {
+		return err
+	} else if built != "" {
+		rules = append(rules, built)
+	}
+
 	assetMode := cfg.AssetMode
 	if *mode != "" {
 		assetMode, err = model.ParseAssetMode(*mode)
@@ -152,22 +181,23 @@ func cmdSync(cfgPath string, args []string) error {
 		}
 	}
 	sessEngine := cfg.SessionEngine
-	if *viaHooks {
-		sessEngine = model.EngineHooks
-	} else if *engine != "" {
+	if *engine != "" {
 		sessEngine, err = model.ParseSessionEngine(*engine)
 		if err != nil {
 			return err
 		}
 	}
 
+	wantSessions := *incSessions || *incSession
+	wantSkills := *incSkills || *incSkill
+	wantMemories := *incMemories || *incMemory
 	doSessions := cfg.SyncSessions
 	doSkills := cfg.SyncSkills
 	doMemories := cfg.SyncMemories
-	if *onlySessions || *onlySkills || *onlyMemories {
-		doSessions = *onlySessions
-		doSkills = *onlySkills
-		doMemories = *onlyMemories
+	if wantSessions || wantSkills || wantMemories {
+		doSessions = wantSessions
+		doSkills = wantSkills
+		doMemories = wantMemories
 	}
 
 	var logFn func(string, ...any)
@@ -178,7 +208,7 @@ func cmdSync(cfgPath string, args []string) error {
 	}
 
 	opts := syncer.Options{
-		Direction:     *direction,
+		Rules:         rules,
 		AssetMode:     assetMode,
 		SessionEngine: sessEngine,
 		ProjectFilter: *project,
@@ -222,10 +252,20 @@ func cmdSync(cfgPath string, args []string) error {
 
 func cmdDaemon(cfgPath string, args []string) error {
 	fs := flag.NewFlagSet("daemon", flag.ExitOnError)
-	direction := fs.String("direction", "", "Sync direction: both, claude-to-agy, agy-to-claude, or <src>-to-<dst>")
+	var rulesFlag stringSliceFlag
+	fs.Var(&rulesFlag, "rule", `Sync rule override, repeatable (e.g. --rule "* -> agy")`)
+	fromAgents := fs.String("from", "", "Source agent(s) (comma-separated or 'all', paired with --to)")
+	toAgents := fs.String("to", "", "Destination agent(s) (comma-separated or 'all', paired with --from)")
+	biShort := fs.Bool("bi", false, "Make --from/--to bidirectional (alias for --bidirectional)")
+	biLong := fs.Bool("bidirectional", false, "Make --from/--to bidirectional")
 	mode := fs.String("mode", "", "Skills/memories sync mode: copy or symlink")
 	engine := fs.String("engine", "", "Session engine: native or hooks")
-	viaHooks := fs.Bool("via-hooks", false, "Use hook-based fallback engine")
+	incSessions := fs.Bool("sessions", false, "Include sessions (combinable with --skills and --memories; defaults to config when none set)")
+	incSession := fs.Bool("session", false, "Alias for --sessions")
+	incSkills := fs.Bool("skills", false, "Include skills (combinable with --sessions and --memories; defaults to config when none set)")
+	incSkill := fs.Bool("skill", false, "Alias for --skills")
+	incMemories := fs.Bool("memories", false, "Include memories (combinable with --sessions and --skills; defaults to config when none set)")
+	incMemory := fs.Bool("memory", false, "Alias for --memories")
 	interval := fs.Duration("interval", 0, "Periodic reconcile interval (e.g. 30s)")
 	once := fs.Bool("once", false, "Run a single cycle and exit")
 	_ = fs.Parse(args)
@@ -236,6 +276,18 @@ func cmdDaemon(cfgPath string, args []string) error {
 	}
 	defer st.Close()
 
+	rules := append([]string(nil), rulesFlag...)
+	if built, err := provider.BuildRuleFromFlags(*fromAgents, *toAgents, *biShort || *biLong); err != nil {
+		return err
+	} else if built != "" {
+		rules = append(rules, built)
+	}
+	if len(rules) > 0 {
+		if _, err := reg.ResolveRules(rules); err != nil {
+			return err
+		}
+	}
+
 	assetMode := cfg.AssetMode
 	if *mode != "" {
 		assetMode, err = model.ParseAssetMode(*mode)
@@ -244,13 +296,21 @@ func cmdDaemon(cfgPath string, args []string) error {
 		}
 	}
 	sessEngine := cfg.SessionEngine
-	if *viaHooks {
-		sessEngine = model.EngineHooks
-	} else if *engine != "" {
+	if *engine != "" {
 		sessEngine, err = model.ParseSessionEngine(*engine)
 		if err != nil {
 			return err
 		}
+	}
+
+	wantSessions := *incSessions || *incSession
+	wantSkills := *incSkills || *incSkill
+	wantMemories := *incMemories || *incMemory
+	doSessions, doSkills, doMemories := true, true, true
+	if wantSessions || wantSkills || wantMemories {
+		doSessions = wantSessions
+		doSkills = wantSkills
+		doMemories = wantMemories
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -258,13 +318,13 @@ func cmdDaemon(cfgPath string, args []string) error {
 
 	return daemon.Run(ctx, cfg, reg, st, daemon.RunOptions{
 		ConfigPath:    resolvedConfigPath(cfgPath),
-		Direction:     *direction,
+		Rules:         rules,
 		AssetMode:     assetMode,
 		SessionEngine: sessEngine,
 		Interval:      *interval,
-		SyncSessions:  true,
-		SyncSkills:    true,
-		SyncMemories:  true,
+		SyncSessions:  doSessions,
+		SyncSkills:    doSkills,
+		SyncMemories:  doMemories,
 		Once:          *once,
 	})
 }

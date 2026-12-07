@@ -52,18 +52,3 @@ func TestLongestPrefixProjectRulesAndLegacyCompat(t *testing.T) {
 		t.Fatalf("dotfiles project: got rules=%v ok=%v", rules, ok)
 	}
 }
-
-func TestLegacyDirectionFieldMigration(t *testing.T) {
-	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "legacy.json")
-	if err := os.WriteFile(cfgPath, []byte(`{"direction":"claude-to-agy","allProjects":true}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := Load(cfgPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(cfg.DefaultRules) != 1 || cfg.DefaultRules[0] != "claude -> agy" {
-		t.Fatalf("expected migrated defaultRules=['claude -> agy'], got %v", cfg.DefaultRules)
-	}
-}

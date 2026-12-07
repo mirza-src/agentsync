@@ -134,11 +134,10 @@ func (r *Registry) DiscoverAllProjects() ([]model.ProjectInfo, error) {
 	return out, nil
 }
 
-// ResolveSyncPairs resolves a direction/rule string into ordered (source, destination) provider pairs.
-// Accepts legacy forms ("both", "claude-to-agy") and arrow rules ("* -> agy", "claude <-> agy", "none").
-func (r *Registry) ResolveSyncPairs(direction string) ([][2]Provider, error) {
-	if strings.TrimSpace(direction) == "" {
+// ResolveSyncPairs resolves a rule string into ordered (source, destination) provider pairs.
+func (r *Registry) ResolveSyncPairs(rule string) ([][2]Provider, error) {
+	if strings.TrimSpace(rule) == "" {
 		return r.ResolveRules([]string{"* <-> *"})
 	}
-	return r.ResolveRules([]string{direction})
+	return r.ResolveRules([]string{rule})
 }

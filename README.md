@@ -4,10 +4,10 @@ Bidirectional CLI and background daemon for synchronizing sessions, skills, and 
 
 ## Features
 
-- **Flexible sync directions:** `both` (bidirectional, default), `claude-to-agy`, `agy-to-claude`, or any `<agent>-to-<agent>` pair.
+- **Flexible multi-agent rules:** `* <-> *` (`all`), `* -> agy`, `claude <-> agy`, `claude+codex -> agy`, `none`, composable via repeatable `--rule` or `--from`/`--to`/`--bi`.
 - **Native session synthesis + hook fallback:**
-  - `native` (default): writes directly to Antigravity's SQLite/protobuf conversation store (`conversations/<id>.db`, `conversation_summaries.db`, FTS index, `annotations/`, `history.jsonl`) and Claude Code's JSONL store (`~/.claude/projects/<encoded>/<id>.jsonl`) with zero token cost and automatic backups.
-  - `hooks` (`--via-hooks`): fallback engine using `~/.gemini/config/hooks.json` (`SessionStart`, `PreInvocation`, `Stop`) for delta injection and shared project memory recall.
+  - `--engine native` (default): writes directly to Antigravity's SQLite/protobuf conversation store (`conversations/<id>.db`, `conversation_summaries.db`, FTS index, `annotations/`, `history.jsonl`) and Claude Code's JSONL store (`~/.claude/projects/<encoded>/<id>.jsonl`) with zero token cost and automatic backups.
+  - `--engine hooks`: fallback engine using `~/.gemini/config/hooks.json` (`SessionStart`, `PreInvocation`, `Stop`) for delta injection and shared project memory recall.
 - **Background daemon:** watches all registered provider directories with `fsnotify` (debounced) plus periodic reconciliation; syncs all projects bidirectionally by default or restricts to selected projects.
 - **Hierarchical TUI picker:** browse your filesystem hierarchy with expand/collapse, live `/` filtering, discovered agent session badges, and multi-select checkboxes (`agentsync projects`).
 - **Session relocation (`agentsync move`):** move any Claude, `agy`, or linked session pair to another project directory (rewriting Claude's encoded folder + JSONL `cwd` + `history.jsonl`, and `agy`'s `conversation_summaries.db` + `raw_summary` + FTS + `trajectory_metadata_blob` + `history.jsonl`).
@@ -26,19 +26,26 @@ agentsync list
 # Interactive hierarchical directory picker to choose synced projects (or ALL)
 agentsync projects
 
-# One-shot bidirectional sync (sessions + skills + memories)
+# One-shot sync (uses config rules by default, or override per run)
 agentsync sync --dry-run
 agentsync sync
-agentsync sync --direction claude-to-agy --mode symlink
-agentsync sync --via-hooks
+agentsync sync --rule "* -> agy"
+agentsync sync --rule "claude <-> agy" --rule "opencode -> agy"
+agentsync sync --from claude --to agy --skills --memories --mode symlink
+agentsync sync --from claude --to agy --bi --sessions --engine hooks
 
 # Move a session (interactive session + directory picker when args omitted)
 agentsync move
 agentsync move <session-id> --to ~/src/personal/my-project
 
-# Run the background daemon (foreground; ideal for systemd)
+# Run the background daemon (hot-reloads config.json without restart)
 agentsync daemon
-agentsync daemon --direction both --interval 30s
+agentsync daemon --interval 30s
+
+# Shell completions (installed automatically by flake.nix)
+agentsync completion bash
+agentsync completion zsh
+agentsync completion fish
 
 # Install/uninstall Antigravity lifecycle hooks (for --via-hooks and shared MEMORY.md)
 agentsync hooks install

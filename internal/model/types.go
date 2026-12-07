@@ -6,35 +6,6 @@ import (
 	"time"
 )
 
-type Direction string
-
-const (
-	DirectionBoth        Direction = "both"
-	DirectionClaudeToAgy Direction = "claude-to-agy"
-	DirectionAgyToClaude Direction = "agy-to-claude"
-)
-
-func ParseDirection(s string) (Direction, error) {
-	switch Direction(strings.ToLower(strings.TrimSpace(s))) {
-	case "", DirectionBoth, "bi", "bidirectional":
-		return DirectionBoth, nil
-	case DirectionClaudeToAgy, "c2a":
-		return DirectionClaudeToAgy, nil
-	case DirectionAgyToClaude, "a2c":
-		return DirectionAgyToClaude, nil
-	default:
-		return "", fmt.Errorf("invalid direction %q (use both, claude-to-agy, or agy-to-claude)", s)
-	}
-}
-
-func (d Direction) AllowClaudeToAgy() bool {
-	return d == DirectionBoth || d == DirectionClaudeToAgy
-}
-
-func (d Direction) AllowAgyToClaude() bool {
-	return d == DirectionBoth || d == DirectionAgyToClaude
-}
-
 type AssetMode string
 
 const (

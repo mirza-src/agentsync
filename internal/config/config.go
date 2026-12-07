@@ -44,7 +44,6 @@ type Config struct {
 	AgyDir            string              `json:"agyDir,omitempty"`
 	AgyConfigDir      string              `json:"agyConfigDir,omitempty"`
 	StateDir          string              `json:"stateDir,omitempty"`
-	Direction         model.Direction     `json:"direction,omitempty"`    // legacy fallback if defaultRules is empty
 	DefaultRules      []string            `json:"defaultRules,omitempty"` // default sync rules, e.g. ["* <-> *"] or ["* -> agy"]
 	GlobalRules       []string            `json:"globalRules,omitempty"`  // optional override for global skills/rules (defaults to defaultRules)
 	AllProjects       bool                `json:"allProjects"`
@@ -137,17 +136,9 @@ func (c *Config) Normalize() {
 	c.AgyConfigDir = expandHome(c.AgyConfigDir)
 	c.StateDir = expandHome(c.StateDir)
 
-	// Migrate legacy "direction" into DefaultRules if DefaultRules is unset.
 	c.DefaultRules = cleanRuleSlice(c.DefaultRules)
 	if len(c.DefaultRules) == 0 {
-		switch c.Direction {
-		case model.DirectionClaudeToAgy:
-			c.DefaultRules = []string{"claude -> agy"}
-		case model.DirectionAgyToClaude:
-			c.DefaultRules = []string{"agy -> claude"}
-		default:
-			c.DefaultRules = []string{"* <-> *"}
-		}
+		c.DefaultRules = []string{"* <-> *"}
 	}
 	c.GlobalRules = cleanRuleSlice(c.GlobalRules)
 	if c.AssetMode == "" {
@@ -195,8 +186,6 @@ func Save(path string, cfg Config) error {
 		path = DefaultPath()
 	}
 	cfg.Normalize()
-	// Avoid writing redundant legacy "direction" alongside "defaultRules".
-	cfg.Direction = ""
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}

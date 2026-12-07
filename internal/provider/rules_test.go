@@ -75,4 +75,18 @@ func TestResolveRulesMultiAgent(t *testing.T) {
 	if len(pairs) != 0 {
 		t.Fatalf("expected 0 pairs for 'none', got %d", len(pairs))
 	}
+
+	// BuildRuleFromFlags CLI sugar
+	r1, err := BuildRuleFromFlags("all", "agy", false)
+	if err != nil || r1 != "* -> agy" {
+		t.Fatalf("BuildRuleFromFlags(all, agy, false) = %q, %v", r1, err)
+	}
+	r2, err := BuildRuleFromFlags("claude,opencode", "agy", false)
+	if err != nil || r2 != "claude+opencode -> agy" {
+		t.Fatalf("BuildRuleFromFlags(claude,opencode, agy, false) = %q, %v", r2, err)
+	}
+	r3, err := BuildRuleFromFlags("claude", "agy", true)
+	if err != nil || r3 != "claude <-> agy" {
+		t.Fatalf("BuildRuleFromFlags(claude, agy, true) = %q, %v", r3, err)
+	}
 }
