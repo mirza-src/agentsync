@@ -21,7 +21,7 @@
           version = self.shortRev or self.dirtyShortRev or "dev";
           src = self;
           subPackages = [ "cmd/agentsync" ];
-          vendorHash = null;
+          vendorHash = "sha256-+J+2edwWrxu+dfs0+GkZW8QBgxPoWtEg2Vo3W4KQwm4=";
           env.CGO_ENABLED = 0;
           ldflags = [
             "-s"
