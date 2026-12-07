@@ -211,6 +211,7 @@ func isNoiseUserText(s string) bool {
 	return strings.HasPrefix(s, "<local-command-") ||
 		strings.HasPrefix(s, "<command-name>") ||
 		strings.HasPrefix(s, "<command-message>") ||
+		strings.HasPrefix(s, "<task-notification>") ||
 		strings.HasPrefix(s, "<system-reminder>")
 }
 

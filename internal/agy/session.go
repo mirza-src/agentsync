@@ -231,7 +231,7 @@ func ListSessions(agyDir, workspaceFilter string) ([]model.Session, error) {
 
 	var out []model.Session
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".db") {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".db") || strings.Contains(e.Name(), ".sync-conflict-") {
 			continue
 		}
 		convID := strings.TrimSuffix(e.Name(), ".db")
