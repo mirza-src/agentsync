@@ -46,9 +46,14 @@ in
       inherit (json) type;
       default = { };
       example = {
-        direction = "both";
+        defaultRules = [ "* -> agy" ];
         allProjects = true;
-        projects = [ ];
+        projects = [
+          {
+            path = "/home/me/src/work";
+            rules = [ "claude <-> agy" ];
+          }
+        ];
         syncSessions = true;
         syncSkills = true;
         syncMemories = true;

@@ -45,15 +45,30 @@ agentsync hooks install
 agentsync hooks status
 ```
 
-## Configuration
+## Configuration & Multi-Agent Rules
 
-Stored at `~/.config/agentsync/config.json` (run `agentsync config init` or `agentsync projects` to create):
+Stored at `~/.config/agentsync/config.json` (run `agentsync config init` or `agentsync projects` to create).
+
+Sync topology uses arrow rules that scale to any number of registered agents:
+
+- `* <-> *` — every registered agent syncs bidirectionally with every other agent
+- `* -> agy` — all other agents sync one-way into `agy`
+- `claude <-> agy` — bidirectional between Claude Code and `agy`
+- `claude <-> agy, opencode -> agy` — combine multiple rules
+- `none` — disable sync for a directory (e.g. exclude a subdirectory under a synced parent)
+
+Per-project rules match by **longest directory prefix** (so a rule on `~/src/giantswarm` automatically applies to every repo underneath it):
 
 ```json
 {
-  "direction": "both",
+  "defaultRules": ["* -> agy"],
   "allProjects": true,
-  "projects": [],
+  "projects": [
+    {
+      "path": "/home/mirza/src/giantswarm",
+      "rules": ["claude <-> agy"]
+    }
+  ],
   "syncSessions": true,
   "syncSkills": true,
   "syncMemories": true,
@@ -63,6 +78,14 @@ Stored at `~/.config/agentsync/config.json` (run `agentsync config init` or `age
   "backupBeforeWrite": true,
   "preserveSymlinks": true
 }
+```
+
+You can also manage rules via CLI or interactively (`r` / `R` in `agentsync projects`):
+
+```bash
+agentsync projects default "* -> agy"
+agentsync projects rule ~/src/giantswarm "claude <-> agy"
+agentsync projects rule ~/src/giantswarm/secret "none"
 ```
 
 ## Adding Another Agent Provider

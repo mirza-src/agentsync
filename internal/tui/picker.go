@@ -10,6 +10,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/mirza-src/agentsync/internal/config"
 	"github.com/mirza-src/agentsync/internal/model"
 )
 
@@ -23,9 +24,10 @@ type treeNode struct {
 }
 
 type ProjectPickResult struct {
-	Saved       bool
-	AllProjects bool
-	Selected    []string
+	Saved        bool
+	AllProjects  bool
+	DefaultRules []string
+	Projects     []config.ProjectRule
 }
 
 type DirPickResult struct {
@@ -55,6 +57,9 @@ type treePickerModel struct {
 	discovered map[string]model.ProjectInfo
 	expanded   map[string]bool
 	selected   map[string]bool
+	rules      map[string][]string // explicit per-dir rule overrides
+	defRules   []string
+	presets    [][]string
 
 	nodes  []treeNode
 	cursor int
@@ -70,9 +75,9 @@ type treePickerModel struct {
 }
 
 // PickProjects runs the interactive hierarchical directory tree picker to configure
-// which projects agentsync should sync (or toggle sync-all mode).
-func PickProjects(root string, discovered []model.ProjectInfo, allProjects bool, current []string) (ProjectPickResult, error) {
-	m := newTreePicker("Select projects to sync", root, discovered, true, allProjects, current)
+// synced projects and per-directory multi-agent sync rules.
+func PickProjects(root string, discovered []model.ProjectInfo, allProjects bool, defaultRules []string, current []config.ProjectRule, presets [][]string) (ProjectPickResult, error) {
+	m := newTreePicker("Select projects & sync rules", root, discovered, true, allProjects, defaultRules, current, presets)
 	p := tea.NewProgram(m, tea.WithAltScreen())
 	final, err := p.Run()
 	if err != nil {
@@ -82,26 +87,42 @@ func PickProjects(root string, discovered []model.ProjectInfo, allProjects bool,
 	if !fm.saved {
 		return ProjectPickResult{Saved: false}, nil
 	}
-	sel := make([]string, 0, len(fm.selected))
+	byPath := make(map[string]config.ProjectRule)
 	for path := range fm.selected {
-		sel = append(sel, path)
+		byPath[path] = config.ProjectRule{Path: path, Rules: fm.rules[path]}
 	}
-	sort.Strings(sel)
+	for path, r := range fm.rules {
+		if len(r) == 0 {
+			continue
+		}
+		if cur, ok := byPath[path]; ok {
+			cur.Rules = r
+			byPath[path] = cur
+		} else {
+			byPath[path] = config.ProjectRule{Path: path, Rules: r}
+		}
+	}
+	out := make([]config.ProjectRule, 0, len(byPath))
+	for _, pr := range byPath {
+		out = append(out, pr)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	return ProjectPickResult{
-		Saved:       true,
-		AllProjects: fm.allProjects,
-		Selected:    sel,
+		Saved:        true,
+		AllProjects:  fm.allProjects,
+		DefaultRules: fm.defRules,
+		Projects:     out,
 	}, nil
 }
 
 // PickDirectory runs the hierarchical directory tree picker in single-select mode
 // (used by `agentsync move` to choose the destination project directory).
 func PickDirectory(title, root string, discovered []model.ProjectInfo, initialHighlight string) (DirPickResult, error) {
-	var init []string
+	var init []config.ProjectRule
 	if initialHighlight != "" {
-		init = []string{initialHighlight}
+		init = []config.ProjectRule{{Path: initialHighlight}}
 	}
-	m := newTreePicker(title, root, discovered, false, false, init)
+	m := newTreePicker(title, root, discovered, false, false, nil, init, nil)
 	if initialHighlight != "" {
 		m.expandAncestors(initialHighlight)
 		m.rebuild()
@@ -124,7 +145,7 @@ func PickDirectory(title, root string, discovered []model.ProjectInfo, initialHi
 	return DirPickResult{Selected: true, Path: fm.picked}, nil
 }
 
-func newTreePicker(title, root string, discovered []model.ProjectInfo, multi, allProjects bool, current []string) *treePickerModel {
+func newTreePicker(title, root string, discovered []model.ProjectInfo, multi, allProjects bool, defaultRules []string, current []config.ProjectRule, presets [][]string) *treePickerModel {
 	if root == "" {
 		root, _ = os.UserHomeDir()
 	}
@@ -133,6 +154,12 @@ func newTreePicker(title, root string, discovered []model.ProjectInfo, multi, al
 	discMap := make(map[string]model.ProjectInfo, len(discovered))
 	for _, d := range discovered {
 		discMap[filepath.Clean(d.Path)] = d
+	}
+	if len(defaultRules) == 0 {
+		defaultRules = []string{"* <-> *"}
+	}
+	if len(presets) == 0 {
+		presets = [][]string{{"* <-> *"}, {"* -> agy"}, {"* -> claude"}, {"none"}}
 	}
 
 	m := &treePickerModel{
@@ -143,13 +170,19 @@ func newTreePicker(title, root string, discovered []model.ProjectInfo, multi, al
 		discovered:  discMap,
 		expanded:    map[string]bool{root: true},
 		selected:    make(map[string]bool),
+		rules:       make(map[string][]string),
+		defRules:    append([]string(nil), defaultRules...),
+		presets:     presets,
 		height:      24,
 	}
 
 	for _, c := range current {
-		clean := filepath.Clean(c)
+		clean := filepath.Clean(c.Path)
 		if multi {
 			m.selected[clean] = true
+			if len(c.Rules) > 0 {
+				m.rules[clean] = append([]string(nil), c.Rules...)
+			}
 		}
 		m.expandAncestors(clean)
 	}
@@ -408,6 +441,15 @@ func (m *treePickerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.multi {
 				m.allProjects = !m.allProjects
 			}
+		case "r":
+			if m.multi && m.cursor < len(m.nodes) {
+				p := m.nodes[m.cursor].Path
+				m.cycleDirRule(p)
+			}
+		case "R":
+			if m.multi {
+				m.cycleDefaultRule()
+			}
 		case "d":
 			m.discoveredOnly = !m.discoveredOnly
 			m.rebuild()
@@ -455,7 +497,7 @@ func (m *treePickerModel) View() string {
 		if !m.allProjects {
 			mode = styleFilter.Render(fmt.Sprintf("SELECTED (%d)", len(m.selected)))
 		}
-		header += "   " + mode
+		header += "   " + mode + "   " + styleBadge.Render("default: "+strings.Join(m.defRules, ", "))
 	}
 	if m.discoveredOnly {
 		header += "   " + styleBadge.Render("[discovered projects]")
@@ -467,7 +509,7 @@ func (m *treePickerModel) View() string {
 	} else {
 		b.WriteString(styleMuted.Render("Root: "+m.root) + "\n")
 	}
-	b.WriteString(strings.Repeat("─", 72) + "\n")
+	b.WriteString(strings.Repeat("─", 80) + "\n")
 
 	if len(m.nodes) == 0 {
 		b.WriteString(styleMuted.Render("  (no matching directories)\n"))
@@ -504,6 +546,13 @@ func (m *treePickerModel) View() string {
 			if badge != "" {
 				line += " " + styleBadge.Render(badge)
 			}
+			if m.multi {
+				if r, ok := m.rules[n.Path]; ok && len(r) > 0 {
+					line += " " + styleSelected.Render("{"+strings.Join(r, ", ")+"}")
+				} else if inh := m.inheritedRule(n.Path); len(inh) > 0 {
+					line += " " + styleInherit.Render("{· "+strings.Join(inh, ", ")+"}")
+				}
+			}
 			if i == m.cursor {
 				line = styleCursor.Render(" " + line + " ")
 			}
@@ -511,13 +560,59 @@ func (m *treePickerModel) View() string {
 		}
 	}
 
-	b.WriteString(strings.Repeat("─", 72) + "\n")
+	b.WriteString(strings.Repeat("─", 80) + "\n")
 	if m.multi {
-		b.WriteString(styleHelp.Render("↑/↓ move • →/←/enter expand • space toggle • a all/selected • d discovered • . hidden • / filter • s save • q quit\n"))
+		b.WriteString(styleHelp.Render("↑/↓ move • →/← expand • space toggle • r dir-rule • R default-rule • a all/sel • d disc • . hidden • / filter • s save • q quit\n"))
 	} else {
 		b.WriteString(styleHelp.Render("↑/↓ move • →/← expand/collapse • d discovered • . hidden • / filter • enter select dir • q cancel\n"))
 	}
 	return b.String()
+}
+
+func (m *treePickerModel) cycleDirRule(path string) {
+	cur := strings.Join(m.rules[path], ", ")
+	if cur == "" {
+		m.rules[path] = append([]string(nil), m.presets[0]...)
+		return
+	}
+	for i, preset := range m.presets {
+		if strings.Join(preset, ", ") == cur {
+			if i+1 < len(m.presets) {
+				m.rules[path] = append([]string(nil), m.presets[i+1]...)
+			} else {
+				delete(m.rules, path) // back to inherit default
+			}
+			return
+		}
+	}
+	delete(m.rules, path)
+}
+
+func (m *treePickerModel) cycleDefaultRule() {
+	cur := strings.Join(m.defRules, ", ")
+	for i, preset := range m.presets {
+		if strings.Join(preset, ", ") == cur {
+			next := m.presets[(i+1)%len(m.presets)]
+			m.defRules = append([]string(nil), next...)
+			return
+		}
+	}
+	m.defRules = append([]string(nil), m.presets[0]...)
+}
+
+func (m *treePickerModel) inheritedRule(path string) []string {
+	bestLen := -1
+	var best []string
+	for p, r := range m.rules {
+		if len(r) == 0 || p == path {
+			continue
+		}
+		if strings.HasPrefix(path, p+string(os.PathSeparator)) && len(p) > bestLen {
+			bestLen = len(p)
+			best = r
+		}
+	}
+	return best
 }
 
 func formatProjectBadge(info *model.ProjectInfo) string {

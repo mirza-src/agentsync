@@ -24,7 +24,7 @@ func TestTreePickerNavigationAndSelection(t *testing.T) {
 	discovered := []model.ProjectInfo{
 		{Path: projA, ClaudeCount: 3, Counts: map[model.Source]int{model.SourceClaude: 3}},
 	}
-	m := newTreePicker("Pick", root, discovered, true, true, nil)
+	m := newTreePicker("Pick", root, discovered, true, true, []string{"* -> agy"}, nil, [][]string{{"* <-> *"}, {"* -> agy"}, {"none"}})
 	if len(m.nodes) < 3 {
 		t.Fatalf("expected ancestors of discovered project auto-expanded, got %d nodes", len(m.nodes))
 	}
@@ -55,6 +55,12 @@ func TestTreePickerNavigationAndSelection(t *testing.T) {
 	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
 	if len(m.nodes) != 1 || m.nodes[0].Path != projA {
 		t.Fatalf("expected only projA in discovered-only view, got %+v", m.nodes)
+	}
+
+	// Cycle per-directory rule with 'r'.
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	if len(m.rules[projA]) != 1 || m.rules[projA][0] != "* <-> *" {
+		t.Fatalf("expected projA rule '* <-> *' after pressing 'r', got %v", m.rules[projA])
 	}
 
 	// Save with 's'.

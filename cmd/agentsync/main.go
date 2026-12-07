@@ -278,13 +278,21 @@ func cmdProjects(cfgPath string, args []string) error {
 	if len(args) > 0 {
 		switch args[0] {
 		case "list", "ls":
+			fmt.Printf("Default rules: %s\n", strings.Join(cfg.DefaultRules, ", "))
+			if len(cfg.GlobalRules) > 0 {
+				fmt.Printf("Global rules:  %s\n", strings.Join(cfg.GlobalRules, ", "))
+			}
 			if cfg.AllProjects {
-				fmt.Println("Mode: all projects")
+				fmt.Printf("Scope:         ALL projects (%d override(s))\n", len(cfg.Projects))
 			} else {
-				fmt.Printf("Mode: selected projects (%d)\n", len(cfg.Projects))
+				fmt.Printf("Scope:         selected projects (%d)\n", len(cfg.Projects))
 			}
 			for _, p := range cfg.Projects {
-				fmt.Println("  " + p)
+				if len(p.Rules) > 0 {
+					fmt.Printf("  %s  [%s]\n", p.Path, strings.Join(p.Rules, ", "))
+				} else {
+					fmt.Printf("  %s  [inherit: %s]\n", p.Path, strings.Join(cfg.DefaultRules, ", "))
+				}
 			}
 			return nil
 		case "all":
@@ -293,6 +301,38 @@ func cmdProjects(cfgPath string, args []string) error {
 				return err
 			}
 			fmt.Println("Configured to sync all projects.")
+			return nil
+		case "default":
+			if len(args) < 2 {
+				return fmt.Errorf("usage: agentsync projects default <rule>...  (e.g. \"* -> agy\" or \"* <-> *\")")
+			}
+			rules := args[1:]
+			if _, err := reg.ResolveRules(rules); err != nil {
+				return err
+			}
+			cfg.DefaultRules = rules
+			if err := config.Save(cfgPath, cfg); err != nil {
+				return err
+			}
+			fmt.Printf("Saved default rules [%s] to %s\n", strings.Join(cfg.DefaultRules, ", "), resolvedConfigPath(cfgPath))
+			return nil
+		case "rule":
+			if len(args) < 3 {
+				return fmt.Errorf("usage: agentsync projects rule <dir> <rule>...  (e.g. \"claude <-> agy\", \"* -> agy\", \"none\")")
+			}
+			abs, err := filepath.Abs(args[1])
+			if err != nil {
+				return err
+			}
+			rules := args[2:]
+			if _, err := reg.ResolveRules(rules); err != nil {
+				return err
+			}
+			cfg.UpsertProjectRule(abs, rules)
+			if err := config.Save(cfgPath, cfg); err != nil {
+				return err
+			}
+			fmt.Printf("Saved rule %s -> [%s] to %s\n", abs, strings.Join(rules, ", "), resolvedConfigPath(cfgPath))
 			return nil
 		case "add":
 			if len(args) < 2 {
@@ -304,7 +344,7 @@ func cmdProjects(cfgPath string, args []string) error {
 				if err != nil {
 					return err
 				}
-				cfg.Projects = append(cfg.Projects, abs)
+				cfg.UpsertProjectRule(abs, nil)
 			}
 			if err := config.Save(cfgPath, cfg); err != nil {
 				return err
@@ -315,18 +355,10 @@ func cmdProjects(cfgPath string, args []string) error {
 			if len(args) < 2 {
 				return fmt.Errorf("usage: agentsync projects remove <dir>...")
 			}
-			drop := make(map[string]bool)
 			for _, a := range args[1:] {
 				abs, _ := filepath.Abs(a)
-				drop[filepath.Clean(abs)] = true
+				cfg.RemoveProject(abs)
 			}
-			var kept []string
-			for _, p := range cfg.Projects {
-				if !drop[filepath.Clean(p)] {
-					kept = append(kept, p)
-				}
-			}
-			cfg.Projects = kept
 			if err := config.Save(cfgPath, cfg); err != nil {
 				return err
 			}
@@ -334,11 +366,13 @@ func cmdProjects(cfgPath string, args []string) error {
 			return nil
 		case "-h", "--help", "help":
 			fmt.Print(`Usage:
-  agentsync projects                Open interactive hierarchical directory picker
-  agentsync projects list           Show configured projects
-  agentsync projects all            Switch back to syncing all projects
-  agentsync projects add <dir>...   Restrict sync to specific project directories
-  agentsync projects remove <dir>   Remove a directory from synced projects
+  agentsync projects                      Open interactive hierarchical directory & rule picker
+  agentsync projects list                 Show default rules and per-project overrides
+  agentsync projects default <rule>...    Set default sync rules (e.g. "* -> agy", "* <-> *")
+  agentsync projects rule <dir> <rule>... Set per-directory sync rule (matches subdirs too)
+  agentsync projects all                  Switch to syncing all projects
+  agentsync projects add <dir>...         Restrict sync to specific project directories
+  agentsync projects remove <dir>...      Remove a directory entry/override
 `)
 			return nil
 		}
@@ -349,7 +383,7 @@ func cmdProjects(cfgPath string, args []string) error {
 		return err
 	}
 	home, _ := os.UserHomeDir()
-	res, err := tui.PickProjects(home, discovered, cfg.AllProjects, cfg.Projects)
+	res, err := tui.PickProjects(home, discovered, cfg.AllProjects, cfg.DefaultRules, cfg.Projects, reg.CommonRulePresets())
 	if err != nil {
 		return err
 	}
@@ -358,16 +392,23 @@ func cmdProjects(cfgPath string, args []string) error {
 		return nil
 	}
 	cfg.AllProjects = res.AllProjects
-	cfg.Projects = res.Selected
+	cfg.DefaultRules = res.DefaultRules
+	cfg.Projects = res.Projects
 	if err := config.Save(cfgPath, cfg); err != nil {
 		return err
 	}
 	if cfg.AllProjects {
-		fmt.Printf("Saved config (%s): syncing ALL projects.\n", resolvedConfigPath(cfgPath))
+		fmt.Printf("Saved config (%s): ALL projects, default [%s], %d override(s).\n",
+			resolvedConfigPath(cfgPath), strings.Join(cfg.DefaultRules, ", "), len(cfg.Projects))
 	} else {
-		fmt.Printf("Saved config (%s): syncing %d selected project(s).\n", resolvedConfigPath(cfgPath), len(cfg.Projects))
-		for _, p := range cfg.Projects {
-			fmt.Println("  " + p)
+		fmt.Printf("Saved config (%s): %d selected project(s), default [%s].\n",
+			resolvedConfigPath(cfgPath), len(cfg.Projects), strings.Join(cfg.DefaultRules, ", "))
+	}
+	for _, p := range cfg.Projects {
+		if len(p.Rules) > 0 {
+			fmt.Printf("  %s  [%s]\n", p.Path, strings.Join(p.Rules, ", "))
+		} else {
+			fmt.Printf("  %s\n", p.Path)
 		}
 	}
 	return nil
@@ -511,15 +552,22 @@ func cmdStatus(cfgPath string) error {
 
 	fmt.Printf("Config:            %s\n", resolvedConfigPath(cfgPath))
 	fmt.Printf("Providers:         %s\n", strings.Join(reg.NameStrings(), ", "))
-	fmt.Printf("Direction:         %s\n", cfg.Direction)
+	fmt.Printf("Default rules:     %s\n", strings.Join(cfg.DefaultRules, ", "))
+	if len(cfg.GlobalRules) > 0 {
+		fmt.Printf("Global rules:      %s\n", strings.Join(cfg.GlobalRules, ", "))
+	}
 	fmt.Printf("Engine:            %s\n", cfg.SessionEngine)
-	fmt.Printf("Asset mode:        %s (skills=%v, memories=%v)\n", cfg.AssetMode, cfg.SyncSkills, cfg.SyncMemories)
+	fmt.Printf("Asset mode:        %s (skills=%v, memories=%v, preserveSymlinks=%v)\n", cfg.AssetMode, cfg.SyncSkills, cfg.SyncMemories, cfg.PreserveSymlinks)
 	if cfg.AllProjects {
-		fmt.Printf("Projects:          ALL\n")
+		fmt.Printf("Projects:          ALL (%d rule override(s))\n", len(cfg.Projects))
 	} else {
 		fmt.Printf("Projects:          %d selected\n", len(cfg.Projects))
-		for _, p := range cfg.Projects {
-			fmt.Printf("                   - %s\n", p)
+	}
+	for _, p := range cfg.Projects {
+		if len(p.Rules) > 0 {
+			fmt.Printf("                   - %s [%s]\n", p.Path, strings.Join(p.Rules, ", "))
+		} else {
+			fmt.Printf("                   - %s\n", p.Path)
 		}
 	}
 	for _, p := range reg.All() {
@@ -585,10 +633,10 @@ func cmdHookHandle(cfgPath string, args []string) error {
 
 	switch args[0] {
 	case "session-start":
-		out := hooks.HandleSessionStart(cfg, st, in)
+		out := hooks.HandleSessionStart(cfg, reg, st, in)
 		return json.NewEncoder(os.Stdout).Encode(out)
 	case "pre-invocation":
-		out := hooks.HandlePreInvocation(cfg, st, in)
+		out := hooks.HandlePreInvocation(cfg, reg, st, in)
 		return json.NewEncoder(os.Stdout).Encode(out)
 	case "stop":
 		_ = syncer.SyncSingleSession(cfg, reg, st, model.SourceAgy, in.ConversationID)
