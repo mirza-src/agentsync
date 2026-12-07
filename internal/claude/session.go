@@ -1,0 +1,713 @@
+package claude
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/mirza-src/agentsync/internal/model"
+)
+
+type rawRecord struct {
+	Type        string          `json:"type"`
+	Subtype     string          `json:"subtype,omitempty"`
+	UUID        string          `json:"uuid,omitempty"`
+	ParentUUID  *string         `json:"parentUuid,omitempty"`
+	SessionID   string          `json:"sessionId,omitempty"`
+	CWD         string          `json:"cwd,omitempty"`
+	Timestamp   string          `json:"timestamp,omitempty"`
+	IsSidechain bool            `json:"isSidechain,omitempty"`
+	IsMeta      bool            `json:"isMeta,omitempty"`
+	LeafUUID    string          `json:"leafUuid,omitempty"`
+	Title       string          `json:"customTitle,omitempty"`
+	Summary     string          `json:"summary,omitempty"`
+	Message     json.RawMessage `json:"message,omitempty"`
+}
+
+type rawMessage struct {
+	Role    string          `json:"role"`
+	Content json.RawMessage `json:"content"`
+}
+
+type contentBlock struct {
+	Type  string          `json:"type"`
+	Text  string          `json:"text,omitempty"`
+	Name  string          `json:"name,omitempty"`
+	Input json.RawMessage `json:"input,omitempty"`
+}
+
+type historyEntry struct {
+	Display        string         `json:"display"`
+	PastedContents map[string]any `json:"pastedContents"`
+	Timestamp      int64          `json:"timestamp"`
+	Project        string         `json:"project"`
+	SessionID      string         `json:"sessionId"`
+}
+
+// ReadSession parses a Claude Code .jsonl session file into a canonical model.Session.
+func ReadSession(jsonlPath string) (*model.Session, error) {
+	f, err := os.Open(jsonlPath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+
+	sessID := strings.TrimSuffix(filepath.Base(jsonlPath), ".jsonl")
+	sess := &model.Session{
+		Source:   model.SourceClaude,
+		ID:       sessID,
+		FilePath: jsonlPath,
+	}
+
+	r := bufio.NewReaderSize(f, 256*1024)
+	turnIdx := 0
+	var customTitle string
+
+	for {
+		line, err := r.ReadBytes('\n')
+		if len(line) > 0 {
+			line = bytes.TrimSpace(line)
+			if len(line) > 0 {
+				var rec rawRecord
+				if jerr := json.Unmarshal(line, &rec); jerr == nil {
+					if rec.SessionID != "" {
+						sess.ID = rec.SessionID
+					}
+					if rec.CWD != "" && sess.Workspace == "" {
+						sess.Workspace = filepath.Clean(rec.CWD)
+					}
+					if rec.Title != "" {
+						customTitle = rec.Title
+					}
+					if rec.Type == "summary" && rec.Summary != "" && customTitle == "" {
+						customTitle = rec.Summary
+					}
+					if rec.UUID != "" && (rec.Type == "user" || rec.Type == "assistant" || rec.Type == "system" || rec.Type == "attachment") {
+						sess.LastUUID = rec.UUID
+					}
+					if rec.Type == "last-prompt" && rec.LeafUUID != "" {
+						sess.LastUUID = rec.LeafUUID
+					}
+					ts := parseTime(rec.Timestamp)
+					if !ts.IsZero() {
+						if sess.CreatedAt.IsZero() || ts.Before(sess.CreatedAt) {
+							sess.CreatedAt = ts
+						}
+						if ts.After(sess.UpdatedAt) {
+							sess.UpdatedAt = ts
+						}
+					}
+
+					if !rec.IsSidechain && !rec.IsMeta && (rec.Type == "user" || rec.Type == "assistant") && len(rec.Message) > 0 {
+						turn, ok := extractTurn(rec, ts, turnIdx)
+						if ok {
+							sess.Turns = append(sess.Turns, turn)
+							turnIdx++
+						}
+					}
+				}
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if sess.UpdatedAt.IsZero() {
+		sess.UpdatedAt = info.ModTime()
+	}
+	if sess.CreatedAt.IsZero() {
+		sess.CreatedAt = sess.UpdatedAt
+	}
+
+	if customTitle != "" {
+		sess.Title = customTitle
+	} else {
+		for _, t := range sess.Turns {
+			if t.Role == model.RoleUser && strings.TrimSpace(t.Content) != "" {
+				sess.Title = summarizeTitle(t.Content)
+				break
+			}
+		}
+	}
+	if sess.Title == "" {
+		sess.Title = sess.ID
+	}
+
+	return sess, nil
+}
+
+func extractTurn(rec rawRecord, ts time.Time, idx int) (model.Turn, bool) {
+	var msg rawMessage
+	if err := json.Unmarshal(rec.Message, &msg); err != nil {
+		return model.Turn{}, false
+	}
+
+	role := model.RoleUser
+	if rec.Type == "assistant" || msg.Role == "assistant" {
+		role = model.RoleAssistant
+	}
+
+	var textParts []string
+	var toolSummaries []string
+
+	// Content may be a JSON string or an array of blocks.
+	var strContent string
+	if err := json.Unmarshal(msg.Content, &strContent); err == nil {
+		strContent = strings.TrimSpace(strContent)
+		if strContent != "" && !isNoiseUserText(strContent) {
+			textParts = append(textParts, strContent)
+		}
+	} else {
+		var blocks []contentBlock
+		if err := json.Unmarshal(msg.Content, &blocks); err == nil {
+			for _, b := range blocks {
+				switch b.Type {
+				case "text":
+					s := strings.TrimSpace(b.Text)
+					if s != "" && (role == model.RoleAssistant || !isNoiseUserText(s)) {
+						textParts = append(textParts, s)
+					}
+				case "tool_use":
+					toolSummaries = append(toolSummaries, formatToolSummary(b.Name, b.Input))
+				}
+			}
+		}
+	}
+
+	if len(textParts) == 0 && len(toolSummaries) == 0 {
+		return model.Turn{}, false
+	}
+
+	return model.Turn{
+		ID:            rec.UUID,
+		Role:          role,
+		Content:       strings.Join(textParts, "\n\n"),
+		ToolSummaries: toolSummaries,
+		Timestamp:     ts,
+		SourceIndex:   idx,
+	}, true
+}
+
+func isNoiseUserText(s string) bool {
+	return strings.HasPrefix(s, "<local-command-") ||
+		strings.HasPrefix(s, "<command-name>") ||
+		strings.HasPrefix(s, "<system-reminder>")
+}
+
+func formatToolSummary(name string, rawInput json.RawMessage) string {
+	var m map[string]any
+	if err := json.Unmarshal(rawInput, &m); err == nil {
+		for _, k := range []string{"file_path", "path", "command", "pattern", "query", "url", "description"} {
+			if v, ok := m[k]; ok {
+				if s, ok := v.(string); ok && s != "" {
+					if len(s) > 100 {
+						s = s[:100] + "..."
+					}
+					return fmt.Sprintf("[tool: %s %s=%q]", name, k, s)
+				}
+			}
+		}
+	}
+	return fmt.Sprintf("[tool: %s]", name)
+}
+
+func summarizeTitle(s string) string {
+	s = strings.TrimSpace(s)
+	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+		s = s[:idx]
+	}
+	s = strings.TrimSpace(s)
+	if len(s) > 72 {
+		return s[:69] + "..."
+	}
+	return s
+}
+
+func parseTime(s string) time.Time {
+	if s == "" {
+		return time.Time{}
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t
+	}
+	return time.Time{}
+}
+
+// ListSessions discovers all Claude Code sessions under ~/.claude/projects.
+// If workspaceFilter is non-empty, only sessions matching that workspace are returned.
+func ListSessions(claudeDir, workspaceFilter string) ([]model.Session, error) {
+	projectsDir := filepath.Join(claudeDir, "projects")
+	entries, err := os.ReadDir(projectsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	historyWorkspaces := loadHistoryProjectMap(claudeDir)
+	var sessions []model.Session
+
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		dirPath := filepath.Join(projectsDir, e.Name())
+		files, err := os.ReadDir(dirPath)
+		if err != nil {
+			continue
+		}
+		for _, f := range files {
+			if f.IsDir() || !strings.HasSuffix(f.Name(), ".jsonl") {
+				continue
+			}
+			// Skip syncthing conflict copies or agent sub-transcripts.
+			if strings.Contains(f.Name(), ".sync-conflict-") || strings.HasPrefix(f.Name(), "agent-") {
+				continue
+			}
+			full := filepath.Join(dirPath, f.Name())
+			sess, err := ReadSession(full)
+			if err != nil {
+				continue
+			}
+			if sess.Workspace == "" {
+				if ws, ok := historyWorkspaces[sess.ID]; ok {
+					sess.Workspace = ws
+				}
+			}
+			if len(sess.Turns) == 0 {
+				continue
+			}
+			if workspaceFilter != "" && filepath.Clean(sess.Workspace) != filepath.Clean(workspaceFilter) {
+				continue
+			}
+			sessions = append(sessions, *sess)
+		}
+	}
+
+	sort.Slice(sessions, func(i, j int) bool {
+		return sessions[i].UpdatedAt.After(sessions[j].UpdatedAt)
+	})
+	return sessions, nil
+}
+
+// FindSession locates a single Claude session by ID (exact or unique prefix).
+func FindSession(claudeDir, idOrPrefix string) (*model.Session, error) {
+	sessions, err := ListSessions(claudeDir, "")
+	if err != nil {
+		return nil, err
+	}
+	var matches []model.Session
+	for _, s := range sessions {
+		if s.ID == idOrPrefix {
+			return &s, nil
+		}
+		if strings.HasPrefix(s.ID, idOrPrefix) {
+			matches = append(matches, s)
+		}
+	}
+	if len(matches) == 1 {
+		return &matches[0], nil
+	}
+	if len(matches) > 1 {
+		return nil, fmt.Errorf("ambiguous Claude session prefix %q (%d matches)", idOrPrefix, len(matches))
+	}
+	return nil, os.ErrNotExist
+}
+
+// DiscoverProjects returns discovered Claude projects with session counts and memory info.
+func DiscoverProjects(claudeDir string) ([]model.ProjectInfo, error) {
+	sessions, err := ListSessions(claudeDir, "")
+	if err != nil {
+		return nil, err
+	}
+	byPath := make(map[string]*model.ProjectInfo)
+	for _, s := range sessions {
+		if s.Workspace == "" {
+			continue
+		}
+		ws := filepath.Clean(s.Workspace)
+		p, ok := byPath[ws]
+		if !ok {
+			p = &model.ProjectInfo{Path: ws}
+			byPath[ws] = p
+		}
+		p.ClaudeCount++
+		if s.UpdatedAt.After(p.LastModified) {
+			p.LastModified = s.UpdatedAt
+		}
+	}
+
+	// Also check memory directories for projects.
+	for ws, p := range byPath {
+		if _, err := os.Stat(filepath.Join(MemoryDir(claudeDir, ws), "MEMORY.md")); err == nil {
+			p.HasMemory = true
+		}
+		if _, err := os.Stat(filepath.Join(ws, ".claude", "skills")); err == nil {
+			p.HasSkills = true
+		}
+	}
+
+	out := make([]model.ProjectInfo, 0, len(byPath))
+	for _, p := range byPath {
+		out = append(out, *p)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Path < out[j].Path
+	})
+	return out, nil
+}
+
+// CreateOrAppendSession creates a new Claude session JSONL file or appends turns to an existing one.
+func CreateOrAppendSession(claudeDir, workspace, sessionID, title string, turns []model.Turn, parentUUID string) (leafUUID string, jsonlPath string, err error) {
+	if workspace == "" {
+		return "", "", fmt.Errorf("workspace is required")
+	}
+	if sessionID == "" {
+		sessionID = uuid.NewString()
+	}
+	ws := filepath.Clean(workspace)
+	dir := ProjectDir(claudeDir, ws)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", "", err
+	}
+	jsonlPath = filepath.Join(dir, sessionID+".jsonl")
+
+	existed := false
+	if _, statErr := os.Stat(jsonlPath); statErr == nil {
+		existed = true
+		if parentUUID == "" {
+			if existing, rerr := ReadSession(jsonlPath); rerr == nil {
+				parentUUID = existing.LastUUID
+			}
+		}
+	}
+
+	var buf bytes.Buffer
+	if !existed {
+		modeLine, _ := json.Marshal(map[string]any{
+			"type":      "mode",
+			"mode":      "normal",
+			"sessionId": sessionID,
+		})
+		buf.Write(modeLine)
+		buf.WriteByte('\n')
+		if title != "" {
+			titleLine, _ := json.Marshal(map[string]any{
+				"type":        "custom-title",
+				"customTitle": title,
+				"sessionId":   sessionID,
+			})
+			buf.Write(titleLine)
+			buf.WriteByte('\n')
+		}
+	}
+
+	prev := parentUUID
+	for _, t := range turns {
+		text := t.RenderedText()
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		ts := t.Timestamp
+		if ts.IsZero() {
+			ts = time.Now().UTC()
+		}
+		entryUUID := uuid.NewString()
+		var parentPtr *string
+		if prev != "" {
+			p := prev
+			parentPtr = &p
+		}
+
+		var rec map[string]any
+		if t.Role == model.RoleUser {
+			rec = map[string]any{
+				"parentUuid":  parentPtr,
+				"isSidechain": false,
+				"type":        "user",
+				"message": map[string]any{
+					"role":    "user",
+					"content": text,
+				},
+				"uuid":       entryUUID,
+				"timestamp":  ts.UTC().Format(time.RFC3339Nano),
+				"userType":   "external",
+				"entrypoint": "cli",
+				"cwd":        ws,
+				"sessionId":  sessionID,
+				"version":    "2.1.332",
+			}
+		} else {
+			rec = map[string]any{
+				"parentUuid":  parentPtr,
+				"isSidechain": false,
+				"type":        "assistant",
+				"message": map[string]any{
+					"id":      "msg_agentsync_" + entryUUID[:8],
+					"type":    "message",
+					"role":    "assistant",
+					"model":   "agentsync-imported",
+					"content": []map[string]any{{"type": "text", "text": text}},
+				},
+				"uuid":       entryUUID,
+				"timestamp":  ts.UTC().Format(time.RFC3339Nano),
+				"userType":   "external",
+				"entrypoint": "cli",
+				"cwd":        ws,
+				"sessionId":  sessionID,
+				"version":    "2.1.332",
+			}
+		}
+		line, merr := json.Marshal(rec)
+		if merr != nil {
+			return "", "", merr
+		}
+		buf.Write(line)
+		buf.WriteByte('\n')
+		prev = entryUUID
+	}
+
+	if prev != "" {
+		lp, _ := json.Marshal(map[string]any{
+			"type":      "last-prompt",
+			"leafUuid":  prev,
+			"sessionId": sessionID,
+		})
+		buf.Write(lp)
+		buf.WriteByte('\n')
+	}
+
+	f, err := os.OpenFile(jsonlPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", "", err
+	}
+	if _, err := f.Write(buf.Bytes()); err != nil {
+		_ = f.Close()
+		return "", "", err
+	}
+	if err := f.Close(); err != nil {
+		return "", "", err
+	}
+
+	if !existed {
+		display := title
+		if display == "" && len(turns) > 0 {
+			display = summarizeTitle(turns[0].Content)
+		}
+		_ = appendHistory(claudeDir, historyEntry{
+			Display:        display,
+			PastedContents: map[string]any{},
+			Timestamp:      time.Now().UnixMilli(),
+			Project:        ws,
+			SessionID:      sessionID,
+		})
+	}
+
+	return prev, jsonlPath, nil
+}
+
+// MoveSession moves a Claude Code session to targetWorkspace, rewriting cwd in its JSONL and history.jsonl.
+func MoveSession(claudeDir, sessionID, targetWorkspace string) (oldWorkspace string, newPath string, err error) {
+	sess, err := FindSession(claudeDir, sessionID)
+	if err != nil {
+		return "", "", err
+	}
+	oldWorkspace = sess.Workspace
+	oldPath := sess.FilePath
+	targetWorkspace = filepath.Clean(targetWorkspace)
+
+	dstDir := ProjectDir(claudeDir, targetWorkspace)
+	if err := os.MkdirAll(dstDir, 0o700); err != nil {
+		return "", "", err
+	}
+	newPath = filepath.Join(dstDir, sess.ID+".jsonl")
+
+	// Rewrite cwd fields line-by-line without altering unknown fields.
+	src, err := os.Open(oldPath)
+	if err != nil {
+		return "", "", err
+	}
+	defer src.Close()
+
+	tmpPath := newPath + ".tmp"
+	dst, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", "", err
+	}
+
+	r := bufio.NewReaderSize(src, 256*1024)
+	w := bufio.NewWriterSize(dst, 256*1024)
+	for {
+		line, rerr := r.ReadBytes('\n')
+		if len(line) > 0 {
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 {
+				var obj map[string]any
+				if jerr := json.Unmarshal(trimmed, &obj); jerr == nil {
+					if _, hasCWD := obj["cwd"]; hasCWD {
+						obj["cwd"] = targetWorkspace
+						if rewritten, merr := json.Marshal(obj); merr == nil {
+							trimmed = rewritten
+						}
+					}
+				}
+				_, _ = w.Write(trimmed)
+				_ = w.WriteByte('\n')
+			}
+		}
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+		if rerr != nil {
+			_ = dst.Close()
+			_ = os.Remove(tmpPath)
+			return "", "", rerr
+		}
+	}
+	if err := w.Flush(); err != nil {
+		_ = dst.Close()
+		_ = os.Remove(tmpPath)
+		return "", "", err
+	}
+	if err := dst.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", "", err
+	}
+	if err := os.Rename(tmpPath, newPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", "", err
+	}
+
+	if oldPath != newPath {
+		_ = os.Remove(oldPath)
+		// Move companion subagent directory if present.
+		oldSubDir := strings.TrimSuffix(oldPath, ".jsonl")
+		newSubDir := strings.TrimSuffix(newPath, ".jsonl")
+		if fi, serr := os.Stat(oldSubDir); serr == nil && fi.IsDir() {
+			_ = os.Rename(oldSubDir, newSubDir)
+		}
+	}
+
+	if err := updateHistoryProject(claudeDir, sess.ID, targetWorkspace); err != nil {
+		return oldWorkspace, newPath, fmt.Errorf("moved session file, failed updating history.jsonl: %w", err)
+	}
+	return oldWorkspace, newPath, nil
+}
+
+func loadHistoryProjectMap(claudeDir string) map[string]string {
+	out := make(map[string]string)
+	f, err := os.Open(filepath.Join(claudeDir, "history.jsonl"))
+	if err != nil {
+		return out
+	}
+	defer f.Close()
+	r := bufio.NewReaderSize(f, 128*1024)
+	for {
+		line, err := r.ReadBytes('\n')
+		if len(line) > 0 {
+			var e historyEntry
+			if json.Unmarshal(bytes.TrimSpace(line), &e) == nil && e.SessionID != "" && e.Project != "" {
+				out[e.SessionID] = filepath.Clean(e.Project)
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	return out
+}
+
+func appendHistory(claudeDir string, e historyEntry) error {
+	line, err := json.Marshal(e)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(filepath.Join(claudeDir, "history.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.Write(append(line, '\n'))
+	return err
+}
+
+func updateHistoryProject(claudeDir, sessionID, newProject string) error {
+	histPath := filepath.Join(claudeDir, "history.jsonl")
+	src, err := os.Open(histPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer src.Close()
+
+	tmpPath := histPath + ".tmp"
+	dst, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+
+	r := bufio.NewReaderSize(src, 128*1024)
+	w := bufio.NewWriterSize(dst, 128*1024)
+	for {
+		line, rerr := r.ReadBytes('\n')
+		if len(line) > 0 {
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 {
+				var obj map[string]any
+				if json.Unmarshal(trimmed, &obj) == nil {
+					if sid, _ := obj["sessionId"].(string); sid == sessionID {
+						obj["project"] = newProject
+						if rewritten, merr := json.Marshal(obj); merr == nil {
+							trimmed = rewritten
+						}
+					}
+				}
+				_, _ = w.Write(trimmed)
+				_ = w.WriteByte('\n')
+			}
+		}
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+		if rerr != nil {
+			_ = dst.Close()
+			_ = os.Remove(tmpPath)
+			return rerr
+		}
+	}
+	if err := w.Flush(); err != nil {
+		_ = dst.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := dst.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return os.Rename(tmpPath, histPath)
+}
