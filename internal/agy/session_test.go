@@ -19,10 +19,20 @@ func TestCreateReadAppendAndMoveSession(t *testing.T) {
 		{Role: model.RoleAssistant, Content: "sure, let's design it", Timestamp: now.Add(time.Second)},
 	}
 
-	convID, _, err := CreateOrAppendSession(agyDir, ws1, "", "CLI Design", turns)
+	convID, dbPath, err := CreateOrAppendSession(agyDir, ws1, "", "CLI Design", turns)
 	if err != nil {
 		t.Fatalf("create failed: %v", err)
 	}
+	db, err := openSQLite(dbPath, true)
+	if err != nil {
+		t.Fatalf("open created db: %v", err)
+	}
+	var uv int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&uv); err != nil || uv != 1 {
+		_ = db.Close()
+		t.Fatalf("expected PRAGMA user_version = 1, got %d (err=%v)", uv, err)
+	}
+	_ = db.Close()
 
 	sess, err := ReadSession(agyDir, convID)
 	if err != nil {

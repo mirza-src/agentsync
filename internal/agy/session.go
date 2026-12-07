@@ -341,6 +341,9 @@ func CreateOrAppendSession(agyDir, workspace, convID, title string, turns []mode
 	if _, err := db.Exec(convSchema); err != nil {
 		return "", "", fmt.Errorf("init conversation db schema: %w", err)
 	}
+	if _, err := db.Exec(`PRAGMA user_version = 1`); err != nil {
+		return "", "", fmt.Errorf("set conversation db user_version: %w", err)
+	}
 
 	now := time.Now().UTC()
 	createdAt := now
@@ -548,7 +551,12 @@ func upsertSummary(agyDir, convID, trajID, title, preview, wsURI string, stepCou
 	if _, err := db.Exec(summariesSchema); err != nil {
 		return err
 	}
+	var uv int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&uv); err == nil && uv == 0 {
+		_, _ = db.Exec(`PRAGMA user_version = 3`)
+	}
 
+	const sqliteTimeFmt = "2006-01-02 15:04:05.999999999+00:00"
 	urisJSON, _ := json.Marshal([]string{wsURI})
 	rawSum := encodeRawSummary(title, trajID, convID, wsURI, stepCount, lastUserIdx, createdAt, updatedAt, lastUserAt, metaBlob)
 
@@ -567,8 +575,8 @@ func upsertSummary(agyDir, convID, trajID, title, preview, wsURI string, stepCou
 			last_user_input_time = excluded.last_user_input_time,
 			last_user_input_step_index = excluded.last_user_input_step_index,
 			raw_summary = excluded.raw_summary`,
-		convID, title, preview, stepCount, updatedAt.UTC().Format(time.RFC3339Nano),
-		string(urisJSON), lastUserAt.UTC().Format(time.RFC3339Nano), lastUserIdx, rawSum)
+		convID, title, preview, stepCount, updatedAt.UTC().Format(sqliteTimeFmt),
+		string(urisJSON), lastUserAt.UTC().Format(sqliteTimeFmt), lastUserIdx, rawSum)
 	if err != nil {
 		return err
 	}
