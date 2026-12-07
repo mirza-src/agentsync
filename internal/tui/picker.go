@@ -59,7 +59,9 @@ type treePickerModel struct {
 	selected   map[string]bool
 	rules      map[string][]string // explicit per-dir rule overrides
 	defRules   []string
-	presets    [][]string
+	agents     []model.Source
+	resolveFn  func([]string) [][2]model.Source
+	editor     *ruleEditor
 
 	nodes  []treeNode
 	cursor int
@@ -76,8 +78,8 @@ type treePickerModel struct {
 
 // PickProjects runs the interactive hierarchical directory tree picker to configure
 // synced projects and per-directory multi-agent sync rules.
-func PickProjects(root string, discovered []model.ProjectInfo, allProjects bool, defaultRules []string, current []config.ProjectRule, presets [][]string) (ProjectPickResult, error) {
-	m := newTreePicker("Select projects & sync rules", root, discovered, true, allProjects, defaultRules, current, presets)
+func PickProjects(root string, discovered []model.ProjectInfo, allProjects bool, defaultRules []string, current []config.ProjectRule, agents []model.Source, resolveFn func([]string) [][2]model.Source) (ProjectPickResult, error) {
+	m := newTreePicker("Select projects & sync rules", root, discovered, true, allProjects, defaultRules, current, agents, resolveFn)
 	p := tea.NewProgram(m, tea.WithAltScreen())
 	final, err := p.Run()
 	if err != nil {
@@ -122,7 +124,7 @@ func PickDirectory(title, root string, discovered []model.ProjectInfo, initialHi
 	if initialHighlight != "" {
 		init = []config.ProjectRule{{Path: initialHighlight}}
 	}
-	m := newTreePicker(title, root, discovered, false, false, nil, init, nil)
+	m := newTreePicker(title, root, discovered, false, false, nil, init, nil, nil)
 	if initialHighlight != "" {
 		m.expandAncestors(initialHighlight)
 		m.rebuild()
@@ -145,7 +147,7 @@ func PickDirectory(title, root string, discovered []model.ProjectInfo, initialHi
 	return DirPickResult{Selected: true, Path: fm.picked}, nil
 }
 
-func newTreePicker(title, root string, discovered []model.ProjectInfo, multi, allProjects bool, defaultRules []string, current []config.ProjectRule, presets [][]string) *treePickerModel {
+func newTreePicker(title, root string, discovered []model.ProjectInfo, multi, allProjects bool, defaultRules []string, current []config.ProjectRule, agents []model.Source, resolveFn func([]string) [][2]model.Source) *treePickerModel {
 	if root == "" {
 		root, _ = os.UserHomeDir()
 	}
@@ -158,8 +160,8 @@ func newTreePicker(title, root string, discovered []model.ProjectInfo, multi, al
 	if len(defaultRules) == 0 {
 		defaultRules = []string{"* <-> *"}
 	}
-	if len(presets) == 0 {
-		presets = [][]string{{"* <-> *"}, {"* -> agy"}, {"* -> claude"}, {"none"}}
+	if len(agents) == 0 {
+		agents = []model.Source{model.SourceClaude, model.SourceAgy}
 	}
 
 	m := &treePickerModel{
@@ -172,7 +174,8 @@ func newTreePicker(title, root string, discovered []model.ProjectInfo, multi, al
 		selected:    make(map[string]bool),
 		rules:       make(map[string][]string),
 		defRules:    append([]string(nil), defaultRules...),
-		presets:     presets,
+		agents:      agents,
+		resolveFn:   resolveFn,
 		height:      24,
 	}
 
@@ -357,6 +360,22 @@ func (m *treePickerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.height = 6
 		}
 	case tea.KeyMsg:
+		if m.editor != nil {
+			act := m.editor.Update(msg)
+			if act.Done {
+				if act.Apply {
+					if m.editor.targetPath == "" {
+						m.defRules = act.Rules
+					} else if act.Inherit {
+						delete(m.rules, m.editor.targetPath)
+					} else {
+						m.rules[m.editor.targetPath] = act.Rules
+					}
+				}
+				m.editor = nil
+			}
+			return m, nil
+		}
 		if m.filtering {
 			switch msg.String() {
 			case "esc":
@@ -444,11 +463,11 @@ func (m *treePickerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "r":
 			if m.multi && m.cursor < len(m.nodes) {
 				p := m.nodes[m.cursor].Path
-				m.cycleDirRule(p)
+				m.openRuleEditor(p)
 			}
 		case "R":
 			if m.multi {
-				m.cycleDefaultRule()
+				m.openRuleEditor("")
 			}
 		case "d":
 			m.discoveredOnly = !m.discoveredOnly
@@ -488,6 +507,9 @@ func (m *treePickerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *treePickerModel) View() string {
+	if m.editor != nil {
+		return m.editor.View(m.root)
+	}
 	var b strings.Builder
 
 	// Header
@@ -562,42 +584,39 @@ func (m *treePickerModel) View() string {
 
 	b.WriteString(strings.Repeat("─", 80) + "\n")
 	if m.multi {
-		b.WriteString(styleHelp.Render("↑/↓ move • →/← expand • space toggle • r dir-rule • R default-rule • a all/sel • d disc • . hidden • / filter • s save • q quit\n"))
+		b.WriteString(styleHelp.Render("↑/↓ move • →/← expand • space toggle • r edit rule • R default rule • a all/sel • d disc • . hidden • / filter • s save • q quit\n"))
 	} else {
 		b.WriteString(styleHelp.Render("↑/↓ move • →/← expand/collapse • d discovered • . hidden • / filter • enter select dir • q cancel\n"))
 	}
 	return b.String()
 }
 
-func (m *treePickerModel) cycleDirRule(path string) {
-	cur := strings.Join(m.rules[path], ", ")
-	if cur == "" {
-		m.rules[path] = append([]string(nil), m.presets[0]...)
-		return
-	}
-	for i, preset := range m.presets {
-		if strings.Join(preset, ", ") == cur {
-			if i+1 < len(m.presets) {
-				m.rules[path] = append([]string(nil), m.presets[i+1]...)
-			} else {
-				delete(m.rules, path) // back to inherit default
-			}
-			return
+func (m *treePickerModel) openRuleEditor(path string) {
+	var curRules []string
+	var inheritRef string
+	if path == "" {
+		curRules = m.defRules
+	} else {
+		curRules = m.rules[path]
+		if inh := m.inheritedRule(path); len(inh) > 0 {
+			inheritRef = strings.Join(inh, ", ")
+		} else {
+			inheritRef = strings.Join(m.defRules, ", ")
 		}
 	}
-	delete(m.rules, path)
-}
-
-func (m *treePickerModel) cycleDefaultRule() {
-	cur := strings.Join(m.defRules, ", ")
-	for i, preset := range m.presets {
-		if strings.Join(preset, ", ") == cur {
-			next := m.presets[(i+1)%len(m.presets)]
-			m.defRules = append([]string(nil), next...)
-			return
+	effective := curRules
+	if len(effective) == 0 {
+		if inh := m.inheritedRule(path); len(inh) > 0 {
+			effective = inh
+		} else {
+			effective = m.defRules
 		}
 	}
-	m.defRules = append([]string(nil), m.presets[0]...)
+	var pairs [][2]model.Source
+	if m.resolveFn != nil {
+		pairs = m.resolveFn(effective)
+	}
+	m.editor = newRuleEditor(path, inheritRef, m.agents, curRules, pairs)
 }
 
 func (m *treePickerModel) inheritedRule(path string) []string {

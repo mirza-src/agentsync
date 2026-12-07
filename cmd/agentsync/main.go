@@ -383,7 +383,22 @@ func cmdProjects(cfgPath string, args []string) error {
 		return err
 	}
 	home, _ := os.UserHomeDir()
-	res, err := tui.PickProjects(home, discovered, cfg.AllProjects, cfg.DefaultRules, cfg.Projects, reg.CommonRulePresets())
+	var agents []model.Source
+	for _, p := range reg.All() {
+		agents = append(agents, p.Name())
+	}
+	resolvePairs := func(rules []string) [][2]model.Source {
+		pairs, err := reg.ResolveRules(rules)
+		if err != nil {
+			return nil
+		}
+		out := make([][2]model.Source, 0, len(pairs))
+		for _, pair := range pairs {
+			out = append(out, [2]model.Source{pair[0].Name(), pair[1].Name()})
+		}
+		return out
+	}
+	res, err := tui.PickProjects(home, discovered, cfg.AllProjects, cfg.DefaultRules, cfg.Projects, agents, resolvePairs)
 	if err != nil {
 		return err
 	}

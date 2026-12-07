@@ -24,7 +24,7 @@ func TestTreePickerNavigationAndSelection(t *testing.T) {
 	discovered := []model.ProjectInfo{
 		{Path: projA, ClaudeCount: 3, Counts: map[model.Source]int{model.SourceClaude: 3}},
 	}
-	m := newTreePicker("Pick", root, discovered, true, true, []string{"* -> agy"}, nil, [][]string{{"* <-> *"}, {"* -> agy"}, {"none"}})
+	m := newTreePicker("Pick", root, discovered, true, true, []string{"* -> agy"}, nil, []model.Source{model.SourceClaude, model.SourceAgy}, nil)
 	if len(m.nodes) < 3 {
 		t.Fatalf("expected ancestors of discovered project auto-expanded, got %d nodes", len(m.nodes))
 	}
@@ -57,16 +57,60 @@ func TestTreePickerNavigationAndSelection(t *testing.T) {
 		t.Fatalf("expected only projA in discovered-only view, got %+v", m.nodes)
 	}
 
-	// Cycle per-directory rule with 'r'.
+	// Open inline rule editor with 'r', pick "Bidirectional — all agents" (row 1), press enter.
 	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	if m.editor == nil {
+		t.Fatalf("expected inline rule editor opened after 'r'")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.editor != nil {
+		t.Fatalf("expected rule editor closed after enter")
+	}
 	if len(m.rules[projA]) != 1 || m.rules[projA][0] != "* <-> *" {
-		t.Fatalf("expected projA rule '* <-> *' after pressing 'r', got %v", m.rules[projA])
+		t.Fatalf("expected projA rule '* <-> *', got %v", m.rules[projA])
 	}
 
 	// Save with 's'.
 	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
 	if !m.saved {
 		t.Fatalf("expected saved=true after pressing 's'")
+	}
+}
+
+func TestCompileAgentFlowsMultiAgent(t *testing.T) {
+	agents := []model.Source{"claude", "agy", "opencode"}
+
+	// All both -> "* <-> *"
+	got := compileAgentFlows(agents, map[model.Source]agentFlow{
+		"claude": flowBoth, "agy": flowBoth, "opencode": flowBoth,
+	})
+	if len(got) != 1 || got[0] != "* <-> *" {
+		t.Fatalf("all both: got %v", got)
+	}
+
+	// Fan-in to agy -> "* -> agy"
+	got = compileAgentFlows(agents, map[model.Source]agentFlow{
+		"claude": flowOut, "agy": flowIn, "opencode": flowOut,
+	})
+	if len(got) != 1 || got[0] != "* -> agy" {
+		t.Fatalf("fan-in agy: got %v", got)
+	}
+
+	// Custom 3-agent: claude <-> agy plus opencode -> claude, opencode -> agy
+	got = compileAgentFlows(agents, map[model.Source]agentFlow{
+		"claude": flowBoth, "agy": flowBoth, "opencode": flowOut,
+	})
+	if len(got) != 3 || got[0] != "claude <-> agy" {
+		t.Fatalf("custom 3-agent: got %v", got)
+	}
+
+	// All off -> "none"
+	got = compileAgentFlows(agents, map[model.Source]agentFlow{
+		"claude": flowOff, "agy": flowOff, "opencode": flowOff,
+	})
+	if len(got) != 1 || got[0] != "none" {
+		t.Fatalf("all off: got %v", got)
 	}
 }
 
