@@ -1,0 +1,48 @@
+{
+  description = "agentsync: bidirectional sync for Claude Code and Antigravity sessions, skills, and memories";
+
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+
+  outputs =
+    { self, nixpkgs }:
+    let
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+        "x86_64-darwin"
+        "aarch64-darwin"
+      ];
+      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+    in
+    {
+      packages = forAllSystems (pkgs: rec {
+        agentsync = pkgs.buildGoModule {
+          pname = "agentsync";
+          version = self.shortRev or self.dirtyShortRev or "dev";
+          src = self;
+          subPackages = [ "cmd/agentsync" ];
+          vendorHash = null;
+          env.CGO_ENABLED = 0;
+          ldflags = [
+            "-s"
+            "-w"
+            "-X main.version=${self.shortRev or "dev"}"
+          ];
+          meta.mainProgram = "agentsync";
+        };
+        default = agentsync;
+      });
+
+      devShells = forAllSystems (pkgs: {
+        default = pkgs.mkShell {
+          packages = with pkgs; [
+            go
+            gopls
+            sqlite
+          ];
+        };
+      });
+
+      homeManagerModules.default = import ./nix/home-manager.nix self;
+    };
+}

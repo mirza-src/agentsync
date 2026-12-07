@@ -1,0 +1,8 @@
+/agentsync
+/result
+/result-*
+/.devenv*
+.devenv.flake.nix
+/.direnv
+*.test
+coverage.out
