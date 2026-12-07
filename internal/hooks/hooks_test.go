@@ -10,6 +10,7 @@ import (
 	"github.com/mirza-src/agentsync/internal/claude"
 	"github.com/mirza-src/agentsync/internal/config"
 	"github.com/mirza-src/agentsync/internal/model"
+	"github.com/mirza-src/agentsync/internal/provider"
 	"github.com/mirza-src/agentsync/internal/state"
 )
 
@@ -72,8 +73,9 @@ func TestInstallUninstallAndSessionHooks(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	reg := provider.DefaultRegistry(cfg)
 	// SessionStart should inject both MEMORY.md and the workspace handoff.
-	startOut := HandleSessionStart(cfg, st, Input{ConversationID: "agy-h1", CWD: ws})
+	startOut := HandleSessionStart(cfg, reg, st, Input{ConversationID: "agy-h1", CWD: ws})
 	if len(startOut.InjectSteps) != 2 {
 		t.Fatalf("expected 2 injectSteps on SessionStart, got %d: %+v", len(startOut.InjectSteps), startOut.InjectSteps)
 	}
@@ -103,13 +105,13 @@ func TestInstallUninstallAndSessionHooks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	preOut := HandlePreInvocation(cfg, st, Input{ConversationID: "agy-h1", CWD: ws})
+	preOut := HandlePreInvocation(cfg, reg, st, Input{ConversationID: "agy-h1", CWD: ws})
 	if len(preOut.InjectSteps) != 1 || !strings.Contains(preOut.InjectSteps[0].SystemMessage.SystemMessage, "second delta turn") {
 		t.Fatalf("expected delta turn on PreInvocation, got %+v", preOut)
 	}
 
 	// Second PreInvocation with no new turns should inject nothing.
-	preOut2 := HandlePreInvocation(cfg, st, Input{ConversationID: "agy-h1", CWD: ws})
+	preOut2 := HandlePreInvocation(cfg, reg, st, Input{ConversationID: "agy-h1", CWD: ws})
 	if len(preOut2.InjectSteps) != 0 {
 		t.Fatalf("expected 0 injectSteps on repeat PreInvocation, got %+v", preOut2)
 	}

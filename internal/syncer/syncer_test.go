@@ -228,3 +228,62 @@ func TestPreserveSymlinksProtectsExternalSymlinks(t *testing.T) {
 		t.Fatalf("expected Claude symlink preserved, got fi=%v err=%v", fi, err)
 	}
 }
+
+func TestPerProjectMultiAgentRules(t *testing.T) {
+	cfg, reg, st, _ := setupTestEnv(t)
+	tmp := t.TempDir()
+	gsRoot := filepath.Join(tmp, "giantswarm")
+	gsRepo := filepath.Join(gsRoot, "rbac-operator")
+	otherRepo := filepath.Join(tmp, "personal", "notes")
+	_ = os.MkdirAll(gsRepo, 0o755)
+	_ = os.MkdirAll(otherRepo, 0o755)
+
+	// Default: everything flows into agy only ("* -> agy").
+	// Override: ~/giantswarm/** syncs bidirectionally ("claude <-> agy").
+	cfg.DefaultRules = []string{"* -> agy"}
+	cfg.AllProjects = true
+	cfg.Projects = []config.ProjectRule{
+		{Path: gsRoot, Rules: []string{"claude <-> agy"}},
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// Create an agy session in gsRepo (should sync back to Claude) and one in otherRepo (must NOT sync to Claude).
+	if _, _, err := agy.CreateOrAppendSession(cfg.AgyDir, gsRepo, "", "GS Agy Thread", []model.Turn{
+		{Role: model.RoleUser, Content: "gs question", Timestamp: now},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := agy.CreateOrAppendSession(cfg.AgyDir, otherRepo, "", "Personal Agy Thread", []model.Turn{
+		{Role: model.RoleUser, Content: "personal question", Timestamp: now},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a Claude session in otherRepo (SHOULD sync into agy).
+	if _, _, err := claude.CreateOrAppendSession(cfg.ClaudeDir, otherRepo, "c-personal", "Personal Claude", []model.Turn{
+		{Role: model.RoleUser, Content: "from claude", Timestamp: now},
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	stats, err := SyncSessions(cfg, reg, st, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.SessionsCreatedAgy != 1 {
+		t.Fatalf("expected 1 agy session created from personal claude, got %+v", stats)
+	}
+	if stats.SessionsCreatedClaude != 1 {
+		t.Fatalf("expected ONLY 1 claude session created (giantswarm only), got %+v", stats)
+	}
+
+	gsClaude, _ := claude.ListSessions(cfg.ClaudeDir, gsRepo)
+	if len(gsClaude) != 1 {
+		t.Fatalf("expected giantswarm agy session synced to claude, got %d", len(gsClaude))
+	}
+	otherClaude, _ := claude.ListSessions(cfg.ClaudeDir, otherRepo)
+	if len(otherClaude) != 1 || otherClaude[0].ID != "c-personal" {
+		t.Fatalf("expected personal agy session NOT synced to claude, got %+v", otherClaude)
+	}
+}

@@ -20,44 +20,66 @@ import (
 // SyncSkills synchronizes global and project-level skills across configured provider pairs
 // using either copy mode (default, 3-way hash/mtime) or symlink mode.
 func SyncSkills(cfg config.Config, reg *provider.Registry, st *state.Store, opts Options) (int, []string) {
-	pairs, err := reg.ResolveSyncPairs(effectiveDirection(cfg, opts))
-	if err != nil {
-		return 0, []string{err.Error()}
-	}
-	mode := effectiveAssetMode(cfg, opts)
 	var synced int
 	var errs []string
 
-	// Deduplicate unordered pairs when direction is bidirectional so 3-way logic runs cleanly.
-	visited := make(map[string]bool)
+	// 1. Global skills using effective global rules (or CLI --direction override).
+	gPairs, err := reg.ResolveRules(globalRules(cfg, opts))
+	if err != nil {
+		return 0, []string{err.Error()}
+	}
+	gMode := assetModeForWorkspace(cfg, opts, "")
+	n, e := runSkillPairs(cfg, st, "global", gPairs, gMode, opts, func(p provider.Provider) string {
+		return p.GlobalSkillsDir()
+	})
+	synced += n
+	errs = append(errs, e...)
 
+	// 2. Project skills using each workspace's resolved rules.
 	projects, _ := reg.DiscoverAllProjects()
-	var workspaces []string
+	wsSet := make(map[string]struct{})
 	for _, p := range projects {
-		if matchesScope(cfg, opts, p.Path) {
-			workspaces = append(workspaces, p.Path)
-		}
+		wsSet[filepath.Clean(p.Path)] = struct{}{}
+	}
+	for _, p := range cfg.Projects {
+		wsSet[filepath.Clean(p.Path)] = struct{}{}
 	}
 	if opts.ProjectFilter != "" {
-		clean := filepath.Clean(opts.ProjectFilter)
-		found := false
-		for _, w := range workspaces {
-			if w == clean {
-				found = true
-				break
-			}
-		}
-		if !found {
-			workspaces = append(workspaces, clean)
-		}
+		wsSet[filepath.Clean(opts.ProjectFilter)] = struct{}{}
 	}
 
-	// Build allowed direction lookup per unordered pair.
-	allowDir := make(map[string]bool)
+	for ws := range wsSet {
+		rules, enabled := rulesForWorkspace(cfg, opts, ws)
+		if !enabled {
+			continue
+		}
+		if pr := cfg.ProjectRuleFor(ws); pr != nil && pr.SyncSkills != nil && !*pr.SyncSkills {
+			continue
+		}
+		pairs, err := reg.ResolveRules(rules)
+		if err != nil {
+			errs = append(errs, err.Error())
+			continue
+		}
+		mode := assetModeForWorkspace(cfg, opts, ws)
+		n, e := runSkillPairs(cfg, st, "project:"+ws, pairs, mode, opts, func(p provider.Provider) string {
+			return p.ProjectSkillsDir(ws)
+		})
+		synced += n
+		errs = append(errs, e...)
+	}
+
+	return synced, errs
+}
+
+func runSkillPairs(cfg config.Config, st *state.Store, scope string, pairs [][2]provider.Provider, mode model.AssetMode, opts Options, dirFn func(provider.Provider) string) (int, []string) {
+	allowDir := make(map[string]bool, len(pairs))
 	for _, pair := range pairs {
 		allowDir[string(pair[0].Name())+"->"+string(pair[1].Name())] = true
 	}
-
+	var synced int
+	var errs []string
+	visited := make(map[string]bool)
 	for _, pair := range pairs {
 		p1, p2 := pair[0], pair[1]
 		if string(p1.Name()) > string(p2.Name()) {
@@ -69,27 +91,16 @@ func SyncSkills(cfg config.Config, reg *provider.Registry, st *state.Store, opts
 		}
 		visited[key] = true
 
+		d1, d2 := dirFn(p1), dirFn(p2)
+		if !dirExists(d1) && !dirExists(d2) {
+			continue
+		}
 		a2b := allowDir[string(p1.Name())+"->"+string(p2.Name())]
 		b2a := allowDir[string(p2.Name())+"->"+string(p1.Name())]
-
-		// 1. Global skills.
-		n, e := syncSkillsDirs(cfg, st, "global", p1, p2, p1.GlobalSkillsDir(), p2.GlobalSkillsDir(), a2b, b2a, mode, opts)
+		n, e := syncSkillsDirs(cfg, st, scope, p1, p2, d1, d2, a2b, b2a, mode, opts)
 		synced += n
 		errs = append(errs, e...)
-
-		// 2. Project skills.
-		for _, ws := range workspaces {
-			d1 := p1.ProjectSkillsDir(ws)
-			d2 := p2.ProjectSkillsDir(ws)
-			if !dirExists(d1) && !dirExists(d2) {
-				continue
-			}
-			n, e := syncSkillsDirs(cfg, st, "project:"+ws, p1, p2, d1, d2, a2b, b2a, mode, opts)
-			synced += n
-			errs = append(errs, e...)
-		}
 	}
-
 	return synced, errs
 }
 

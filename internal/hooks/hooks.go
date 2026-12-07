@@ -12,6 +12,7 @@ import (
 	"github.com/mirza-src/agentsync/internal/claude"
 	"github.com/mirza-src/agentsync/internal/config"
 	"github.com/mirza-src/agentsync/internal/model"
+	"github.com/mirza-src/agentsync/internal/provider"
 	"github.com/mirza-src/agentsync/internal/state"
 )
 
@@ -143,12 +144,19 @@ func ReadInput(r io.Reader) (Input, error) {
 
 // HandleSessionStart injects shared Claude project memory (if present) and any queued
 // hook-mode Claude session handoff context for this conversation or workspace.
-func HandleSessionStart(cfg config.Config, st *state.Store, in Input) Output {
+func HandleSessionStart(cfg config.Config, reg *provider.Registry, st *state.Store, in Input) Output {
 	var out Output
 	ws := resolveWorkspace(in)
+	if ws == "" {
+		return out
+	}
+	rules, enabled := cfg.RulesForProject(ws)
+	if !enabled || !reg.AllowsDirection(rules, model.SourceClaude, model.SourceAgy) {
+		return out
+	}
 
 	// 1. Inject Claude project MEMORY.md if available and memories sync is enabled.
-	if cfg.SyncMemories && ws != "" && cfg.Direction.AllowClaudeToAgy() {
+	if cfg.SyncMemories {
 		memDir := claude.MemoryDir(cfg.ClaudeDir, ws)
 		memFile := filepath.Join(memDir, "MEMORY.md")
 		if data, err := os.ReadFile(memFile); err == nil {
@@ -163,14 +171,14 @@ func HandleSessionStart(cfg config.Config, st *state.Store, in Input) Output {
 	}
 
 	// 2. If hooks session engine is active and a handoff exists for this conversation or workspace, inject it.
-	if cfg.SyncSessions && cfg.Direction.AllowClaudeToAgy() && st != nil {
+	if cfg.SyncSessions && st != nil {
 		if link, err := st.GetLinkByAgyID(in.ConversationID); err == nil && link != nil && link.Engine == string(model.EngineHooks) {
 			if msg := buildDeltaContext(cfg, st, link); msg != "" {
 				out.InjectSteps = append(out.InjectSteps, InjectStep{
 					SystemMessage: &SystemMessagePayload{SystemMessage: msg},
 				})
 			}
-		} else if ws != "" && cfg.SessionEngine == model.EngineHooks {
+		} else if cfg.SessionEngineForProject(ws) == model.EngineHooks {
 			if handoff := consumePendingWorkspaceHandoff(cfg.StateDir, ws); handoff != "" {
 				out.InjectSteps = append(out.InjectSteps, InjectStep{
 					SystemMessage: &SystemMessagePayload{SystemMessage: handoff},
@@ -184,13 +192,21 @@ func HandleSessionStart(cfg config.Config, st *state.Store, in Input) Output {
 
 // HandlePreInvocation checks if a linked Claude session has new turns since the last sync
 // and injects the delta into agy before model invocation.
-func HandlePreInvocation(cfg config.Config, st *state.Store, in Input) Output {
+func HandlePreInvocation(cfg config.Config, reg *provider.Registry, st *state.Store, in Input) Output {
 	var out Output
-	if !cfg.SyncSessions || !cfg.Direction.AllowClaudeToAgy() || st == nil || in.ConversationID == "" {
+	if !cfg.SyncSessions || st == nil || in.ConversationID == "" {
 		return out
 	}
 	link, err := st.GetLinkByAgyID(in.ConversationID)
 	if err != nil || link == nil {
+		return out
+	}
+	ws := link.Workspace
+	if ws == "" {
+		ws = resolveWorkspace(in)
+	}
+	rules, enabled := cfg.RulesForProject(ws)
+	if !enabled || !reg.AllowsDirection(rules, model.SourceClaude, model.SourceAgy) {
 		return out
 	}
 	if msg := buildDeltaContext(cfg, st, link); msg != "" {

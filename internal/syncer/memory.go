@@ -14,59 +14,51 @@ import (
 
 // SyncMemories synchronizes project auto-memory directories (e.g. MEMORY.md + topic files)
 // and instruction/rule files (CLAUDE.md <-> AGENTS.md and global rules) across configured
-// provider pairs in either copy (default) or symlink mode.
+// provider pairs using per-project rules in either copy (default) or symlink mode.
 func SyncMemories(cfg config.Config, reg *provider.Registry, st *state.Store, opts Options) (int, []string) {
-	pairs, err := reg.ResolveSyncPairs(effectiveDirection(cfg, opts))
-	if err != nil {
-		return 0, []string{err.Error()}
-	}
-	mode := effectiveAssetMode(cfg, opts)
 	var synced int
 	var errs []string
 
-	allowDir := make(map[string]bool)
-	for _, pair := range pairs {
-		allowDir[string(pair[0].Name())+"->"+string(pair[1].Name())] = true
+	// 1. Global rule files using effective global rules.
+	gPairs, err := reg.ResolveRules(globalRules(cfg, opts))
+	if err != nil {
+		return 0, []string{err.Error()}
 	}
+	gMode := assetModeForWorkspace(cfg, opts, "")
+	forUnorderedPairs(gPairs, func(p1, p2 provider.Provider, a2b, b2a bool) {
+		n, e := syncRulePair(cfg, st, "global-rule", p1.Name(), p2.Name(), p1.GlobalRuleFile(), p2.GlobalRuleFile(), a2b, b2a, gMode, opts)
+		synced += n
+		errs = append(errs, e...)
+	})
 
+	// 2. Per-project auto-memories & project rule files using each workspace's resolved rules.
 	projects, _ := reg.DiscoverAllProjects()
 	wsSet := make(map[string]struct{})
 	for _, p := range projects {
-		if matchesScope(cfg, opts, p.Path) {
-			wsSet[filepath.Clean(p.Path)] = struct{}{}
-		}
+		wsSet[filepath.Clean(p.Path)] = struct{}{}
 	}
 	for _, p := range cfg.Projects {
-		if matchesScope(cfg, opts, p) {
-			wsSet[filepath.Clean(p)] = struct{}{}
-		}
+		wsSet[filepath.Clean(p.Path)] = struct{}{}
 	}
 	if opts.ProjectFilter != "" {
 		wsSet[filepath.Clean(opts.ProjectFilter)] = struct{}{}
 	}
 
-	visited := make(map[string]bool)
-	for _, pair := range pairs {
-		p1, p2 := pair[0], pair[1]
-		if string(p1.Name()) > string(p2.Name()) {
-			p1, p2 = p2, p1
-		}
-		key := string(p1.Name()) + "|" + string(p2.Name())
-		if visited[key] {
+	for ws := range wsSet {
+		rules, enabled := rulesForWorkspace(cfg, opts, ws)
+		if !enabled {
 			continue
 		}
-		visited[key] = true
-
-		a2b := allowDir[string(p1.Name())+"->"+string(p2.Name())]
-		b2a := allowDir[string(p2.Name())+"->"+string(p1.Name())]
-
-		// 1. Global rule file (e.g. ~/.claude/CLAUDE.md <-> ~/.gemini/config/rules/global.md).
-		n, e := syncRulePair(cfg, st, "global-rule", p1.Name(), p2.Name(), p1.GlobalRuleFile(), p2.GlobalRuleFile(), a2b, b2a, mode, opts)
-		synced += n
-		errs = append(errs, e...)
-
-		// 2. Per-project auto-memories & project rule files.
-		for ws := range wsSet {
+		if pr := cfg.ProjectRuleFor(ws); pr != nil && pr.SyncMemories != nil && !*pr.SyncMemories {
+			continue
+		}
+		pairs, err := reg.ResolveRules(rules)
+		if err != nil {
+			errs = append(errs, err.Error())
+			continue
+		}
+		mode := assetModeForWorkspace(cfg, opts, ws)
+		forUnorderedPairs(pairs, func(p1, p2 provider.Provider, a2b, b2a bool) {
 			mem1 := p1.ProjectMemoryDir(ws)
 			mem2 := p2.ProjectMemoryDir(ws)
 			if dirExists(mem1) || dirExists(mem2) {
@@ -88,7 +80,7 @@ func SyncMemories(cfg config.Config, reg *provider.Registry, st *state.Store, op
 				synced += n
 				errs = append(errs, e...)
 			}
-		}
+		})
 	}
 
 	// Write a small global helper rule for agy so it knows where synced project memories live.
@@ -97,6 +89,26 @@ func SyncMemories(cfg config.Config, reg *provider.Registry, st *state.Store, op
 	}
 
 	return synced, errs
+}
+
+func forUnorderedPairs(pairs [][2]provider.Provider, fn func(p1, p2 provider.Provider, a2b, b2a bool)) {
+	allowDir := make(map[string]bool, len(pairs))
+	for _, pair := range pairs {
+		allowDir[string(pair[0].Name())+"->"+string(pair[1].Name())] = true
+	}
+	visited := make(map[string]bool)
+	for _, pair := range pairs {
+		p1, p2 := pair[0], pair[1]
+		if string(p1.Name()) > string(p2.Name()) {
+			p1, p2 = p2, p1
+		}
+		key := string(p1.Name()) + "|" + string(p2.Name())
+		if visited[key] {
+			continue
+		}
+		visited[key] = true
+		fn(p1, p2, allowDir[string(p1.Name())+"->"+string(p2.Name())], allowDir[string(p2.Name())+"->"+string(p1.Name())])
+	}
 }
 
 func syncMemoryDirSymlink(scope string, p1, p2 model.Source, dir1, dir2 string, a2b, b2a bool, opts Options) (int, []string) {

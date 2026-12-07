@@ -95,8 +95,9 @@ func Run(ctx context.Context, cfg config.Config, reg *provider.Registry, st *sta
 	}
 
 	dir := opts.Direction
-	if dir == "" {
-		dir = string(cfg.Direction)
+	dirLabel := dir
+	if dirLabel == "" {
+		dirLabel = strings.Join(cfg.DefaultRules, ", ")
 	}
 	mode := opts.AssetMode
 	if mode == "" {
@@ -110,7 +111,7 @@ func Run(ctx context.Context, cfg config.Config, reg *provider.Registry, st *sta
 	status := Status{
 		PID:       os.Getpid(),
 		Running:   true,
-		Direction: dir,
+		Direction: dirLabel,
 		AssetMode: mode,
 		Engine:    string(engine),
 		StartedAt: time.Now().UTC(),
@@ -173,8 +174,8 @@ func Run(ctx context.Context, cfg config.Config, reg *provider.Registry, st *sta
 		}
 	}
 
-	logf("agentsync daemon starting (direction=%s mode=%s engine=%s interval=%s allProjects=%v)",
-		dir, mode, engine, interval, cfg.AllProjects)
+	logf("agentsync daemon starting (rules=%s mode=%s engine=%s interval=%s allProjects=%v)",
+		dirLabel, mode, engine, interval, cfg.AllProjects)
 	runCycle("startup")
 	if opts.Once {
 		return nil
