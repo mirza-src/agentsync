@@ -374,7 +374,7 @@ func cmdMove(cfgPath string, args []string) error {
 	targetDir := fs.String("to", "", "Target project directory")
 	source := fs.String("source", "auto", "Source agent: auto, both, claude, agy (or any registered agent)")
 	dryRun := fs.Bool("dry-run", false, "Preview move without modifying files")
-	_ = fs.Parse(args)
+	_ = fs.Parse(reorderFlags(args, map[string]bool{"--to": true, "-to": true, "--source": true, "-source": true}))
 
 	cfg, reg, st, err := loadRuntime(cfgPath)
 	if err != nil {
@@ -646,4 +646,27 @@ func short(id string) string {
 		return id[:8]
 	}
 	return id
+}
+
+// reorderFlags moves flags before positional args so stdlib flag.FlagSet accepts
+// invocations like `agentsync move <id> --to <dir>`.
+func reorderFlags(args []string, valueFlags map[string]bool) []string {
+	var flags, pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			flags = append(flags, a)
+			if !strings.Contains(a, "=") && valueFlags[a] && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+			continue
+		}
+		pos = append(pos, a)
+	}
+	return append(flags, pos...)
 }
