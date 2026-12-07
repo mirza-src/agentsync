@@ -43,6 +43,8 @@ type Config struct {
 	ClaudeDir         string              `json:"claudeDir,omitempty"`
 	AgyDir            string              `json:"agyDir,omitempty"`
 	AgyConfigDir      string              `json:"agyConfigDir,omitempty"`
+	OpenCodeDir       string              `json:"openCodeDir,omitempty"`
+	OpenCodeConfigDir string              `json:"openCodeConfigDir,omitempty"`
 	StateDir          string              `json:"stateDir,omitempty"`
 	DefaultRules      []string            `json:"defaultRules,omitempty"` // default sync rules, e.g. ["* <-> *"] or ["* -> agy"]
 	GlobalRules       []string            `json:"globalRules,omitempty"`  // optional override for global skills/rules (defaults to defaultRules)
@@ -80,6 +82,8 @@ func Default() Config {
 		ClaudeDir:         filepath.Join(home, ".claude"),
 		AgyDir:            filepath.Join(home, ".gemini", "antigravity-cli"),
 		AgyConfigDir:      filepath.Join(home, ".gemini", "config"),
+		OpenCodeDir:       filepath.Join(home, ".local", "share", "opencode"),
+		OpenCodeConfigDir: filepath.Join(home, ".config", "opencode"),
 		StateDir:          DefaultStateDir(),
 		DefaultRules:      []string{"* <-> *"},
 		AllProjects:       true,
@@ -128,12 +132,20 @@ func (c *Config) Normalize() {
 	if c.AgyConfigDir == "" {
 		c.AgyConfigDir = def.AgyConfigDir
 	}
+	if c.OpenCodeDir == "" {
+		c.OpenCodeDir = def.OpenCodeDir
+	}
+	if c.OpenCodeConfigDir == "" {
+		c.OpenCodeConfigDir = def.OpenCodeConfigDir
+	}
 	if c.StateDir == "" {
 		c.StateDir = def.StateDir
 	}
 	c.ClaudeDir = expandHome(c.ClaudeDir)
 	c.AgyDir = expandHome(c.AgyDir)
 	c.AgyConfigDir = expandHome(c.AgyConfigDir)
+	c.OpenCodeDir = expandHome(c.OpenCodeDir)
+	c.OpenCodeConfigDir = expandHome(c.OpenCodeConfigDir)
 	c.StateDir = expandHome(c.StateDir)
 
 	c.DefaultRules = cleanRuleSlice(c.DefaultRules)

@@ -2,6 +2,7 @@ package model
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 )
@@ -45,8 +46,9 @@ func ParseSessionEngine(s string) (SessionEngine, error) {
 type Source string
 
 const (
-	SourceClaude Source = "claude"
-	SourceAgy    Source = "agy"
+	SourceClaude   Source = "claude"
+	SourceAgy      Source = "agy"
+	SourceOpenCode Source = "opencode"
 )
 
 type Role string
@@ -134,4 +136,46 @@ func (s *SyncStats) RecordUpdated(dst Source) {
 	} else if dst == SourceClaude {
 		s.SessionsUpdatedClaude++
 	}
+}
+
+func (s SyncStats) TotalSessionChanges() int {
+	total := 0
+	for _, n := range s.SessionsCreated {
+		total += n
+	}
+	for _, n := range s.SessionsUpdated {
+		total += n
+	}
+	return total
+}
+
+func (s SyncStats) FormatSessionCounts(providers []string) string {
+	seen := make(map[string]bool)
+	var names []string
+	for _, p := range providers {
+		if !seen[p] {
+			seen[p] = true
+			names = append(names, p)
+		}
+	}
+	for p := range s.SessionsCreated {
+		if !seen[string(p)] {
+			seen[string(p)] = true
+			names = append(names, string(p))
+		}
+	}
+	for p := range s.SessionsUpdated {
+		if !seen[string(p)] {
+			seen[string(p)] = true
+			names = append(names, string(p))
+		}
+	}
+	sort.Strings(names)
+	var parts []string
+	for _, n := range names {
+		src := Source(n)
+		parts = append(parts, fmt.Sprintf("+%s:%d ~%s:%d", n, s.SessionsCreated[src], n, s.SessionsUpdated[src]))
+	}
+	parts = append(parts, fmt.Sprintf("skipped:%d", s.SessionsSkipped))
+	return strings.Join(parts, " ")
 }

@@ -1,6 +1,6 @@
 # agentsync
 
-Bidirectional CLI and background daemon for synchronizing sessions, skills, and memories across AI coding agents (starting with **Claude Code** and **Antigravity (`agy`)**), built around a pluggable `provider.Provider` interface so additional agents can be integrated cleanly.
+Bidirectional CLI and background daemon for synchronizing sessions, skills, and memories across AI coding agents (**Claude Code**, **Antigravity (`agy`)**, and **OpenCode**), built around a pluggable `provider.Provider` interface so additional agents can be integrated cleanly.
 
 ## Features
 
