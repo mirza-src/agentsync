@@ -51,8 +51,11 @@ func TestDaemonWatchesAndSyncsChanges(t *testing.T) {
 	defer cancel()
 
 	done := make(chan error, 1)
+	cfgPath := filepath.Join(tmp, "config.json")
+	_ = config.Save(cfgPath, cfg)
 	go func() {
 		done <- Run(ctx, cfg, reg, st, RunOptions{
+			ConfigPath:   cfgPath,
 			SyncSessions: true,
 			SyncSkills:   true,
 			SyncMemories: true,
@@ -103,5 +106,86 @@ func TestDaemonWatchesAndSyncsChanges(t *testing.T) {
 	}
 	if !synced {
 		t.Fatalf("daemon did not sync new session and skill via fsnotify within timeout")
+	}
+}
+
+func TestDaemonHotReloadsConfig(t *testing.T) {
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "proj")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.ClaudeDir = filepath.Join(tmp, "claude")
+	cfg.AgyDir = filepath.Join(tmp, "agy")
+	cfg.AgyConfigDir = filepath.Join(tmp, "agy-cfg")
+	cfg.StateDir = filepath.Join(tmp, "state")
+	cfg.DefaultRules = []string{"none"} // start disabled
+	cfg.IntervalSeconds = 60
+
+	_ = os.MkdirAll(filepath.Join(cfg.ClaudeDir, "projects"), 0o755)
+	_ = os.MkdirAll(filepath.Join(cfg.AgyDir, "conversations"), 0o755)
+
+	cfgPath := filepath.Join(tmp, "cfg", "config.json")
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a Claude session upfront.
+	now := time.Now().UTC()
+	if _, _, err := claude.CreateOrAppendSession(cfg.ClaudeDir, ws, "reload-1", "Reload Test", []model.Turn{
+		{Role: model.RoleUser, Content: "hello reload", Timestamp: now},
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := provider.DefaultRegistry(cfg)
+	st, err := state.Open(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, cfg, reg, st, RunOptions{
+			ConfigPath:   cfgPath,
+			SyncSessions: true,
+			SyncSkills:   false,
+			SyncMemories: false,
+			Log:          func(string, ...any) {},
+		})
+	}()
+
+	time.Sleep(300 * time.Millisecond)
+	if sessions, _ := agy.ListSessions(cfg.AgyDir, ws); len(sessions) != 0 {
+		t.Fatalf("expected 0 agy sessions while defaultRules=none, got %d", len(sessions))
+	}
+
+	// Update config.json at runtime (atomic rename via config.Save) -> enable * -> agy.
+	cfg.DefaultRules = []string{"* -> agy"}
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	synced := false
+	for time.Now().Before(deadline) {
+		if sessions, _ := agy.ListSessions(cfg.AgyDir, ws); len(sessions) == 1 {
+			synced = true
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("daemon error: %v", err)
+	}
+	if !synced {
+		t.Fatalf("daemon did not hot-reload updated config.json and sync session")
 	}
 }

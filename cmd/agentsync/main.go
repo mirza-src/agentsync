@@ -257,13 +257,14 @@ func cmdDaemon(cfgPath string, args []string) error {
 	defer stop()
 
 	return daemon.Run(ctx, cfg, reg, st, daemon.RunOptions{
+		ConfigPath:    resolvedConfigPath(cfgPath),
 		Direction:     *direction,
 		AssetMode:     assetMode,
 		SessionEngine: sessEngine,
 		Interval:      *interval,
-		SyncSessions:  cfg.SyncSessions,
-		SyncSkills:    cfg.SyncSkills,
-		SyncMemories:  cfg.SyncMemories,
+		SyncSessions:  true,
+		SyncSkills:    true,
+		SyncMemories:  true,
 		Once:          *once,
 	})
 }

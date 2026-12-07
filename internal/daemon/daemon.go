@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -33,6 +34,7 @@ type Status struct {
 }
 
 type RunOptions struct {
+	ConfigPath    string
 	Direction     string
 	AssetMode     model.AssetMode
 	SessionEngine model.SessionEngine
@@ -86,34 +88,49 @@ func Run(ctx context.Context, cfg config.Config, reg *provider.Registry, st *sta
 		}
 	}
 
-	interval := opts.Interval
-	if interval <= 0 {
-		interval = time.Duration(cfg.IntervalSeconds) * time.Second
+	cfgPath := opts.ConfigPath
+	if cfgPath == "" {
+		cfgPath = config.DefaultPath()
 	}
-	if interval < 2*time.Second {
-		interval = 2 * time.Second
-	}
+	cfgSig := fileSignature(cfgPath)
 
-	dir := opts.Direction
-	dirLabel := dir
-	if dirLabel == "" {
-		dirLabel = strings.Join(cfg.DefaultRules, ", ")
+	effectiveInterval := func(c config.Config) time.Duration {
+		iv := opts.Interval
+		if iv <= 0 {
+			iv = time.Duration(c.IntervalSeconds) * time.Second
+		}
+		if iv < 2*time.Second {
+			iv = 2 * time.Second
+		}
+		return iv
 	}
-	mode := opts.AssetMode
-	if mode == "" {
-		mode = cfg.AssetMode
+	interval := effectiveInterval(cfg)
+
+	effectiveRuleLabel := func(c config.Config) string {
+		if opts.Direction != "" {
+			return opts.Direction
+		}
+		return strings.Join(c.DefaultRules, ", ")
 	}
-	engine := opts.SessionEngine
-	if engine == "" {
-		engine = cfg.SessionEngine
+	effectiveMode := func(c config.Config) model.AssetMode {
+		if opts.AssetMode != "" {
+			return opts.AssetMode
+		}
+		return c.AssetMode
+	}
+	effectiveEngine := func(c config.Config) model.SessionEngine {
+		if opts.SessionEngine != "" {
+			return opts.SessionEngine
+		}
+		return c.SessionEngine
 	}
 
 	status := Status{
 		PID:       os.Getpid(),
 		Running:   true,
-		Direction: dirLabel,
-		AssetMode: mode,
-		Engine:    string(engine),
+		Direction: effectiveRuleLabel(cfg),
+		AssetMode: effectiveMode(cfg),
+		Engine:    string(effectiveEngine(cfg)),
 		StartedAt: time.Now().UTC(),
 	}
 
@@ -129,15 +146,15 @@ func Run(ctx context.Context, cfg config.Config, reg *provider.Registry, st *sta
 
 	runCycle := func(reason string) {
 		syncOpts := syncer.Options{
-			Direction:     dir,
-			AssetMode:     mode,
-			SessionEngine: engine,
+			Direction:     opts.Direction,
+			AssetMode:     effectiveMode(cfg),
+			SessionEngine: effectiveEngine(cfg),
 			Log:           logf,
 		}
 		var combined model.SyncStats
 		var lastErr string
 
-		if opts.SyncSessions {
+		if opts.SyncSessions && cfg.SyncSessions {
 			s, err := syncer.SyncSessions(cfg, reg, st, syncOpts)
 			if err != nil {
 				lastErr = err.Error()
@@ -146,17 +163,20 @@ func Run(ctx context.Context, cfg config.Config, reg *provider.Registry, st *sta
 				combined = s
 			}
 		}
-		if opts.SyncSkills {
+		if opts.SyncSkills && cfg.SyncSkills {
 			n, errs := syncer.SyncSkills(cfg, reg, st, syncOpts)
 			combined.SkillsSynced = n
 			combined.Errors = append(combined.Errors, errs...)
 		}
-		if opts.SyncMemories {
+		if opts.SyncMemories && cfg.SyncMemories {
 			n, errs := syncer.SyncMemories(cfg, reg, st, syncOpts)
 			combined.MemoriesSynced = n
 			combined.Errors = append(combined.Errors, errs...)
 		}
 
+		status.Direction = effectiveRuleLabel(cfg)
+		status.AssetMode = effectiveMode(cfg)
+		status.Engine = string(effectiveEngine(cfg))
 		status.LastSyncAt = time.Now().UTC()
 		status.LastStats = combined
 		status.LastError = lastErr
@@ -165,7 +185,7 @@ func Run(ctx context.Context, cfg config.Config, reg *provider.Registry, st *sta
 		totalChanges := combined.SessionsCreatedAgy + combined.SessionsUpdatedAgy +
 			combined.SessionsCreatedClaude + combined.SessionsUpdatedClaude +
 			combined.SkillsSynced + combined.MemoriesSynced
-		if totalChanges > 0 || reason == "startup" {
+		if totalChanges > 0 || reason == "startup" || reason == "config-reload" {
 			logf("sync (%s): +agy=%d ~agy=%d +claude=%d ~claude=%d skills=%d memories=%d errs=%d",
 				reason,
 				combined.SessionsCreatedAgy, combined.SessionsUpdatedAgy,
@@ -175,7 +195,7 @@ func Run(ctx context.Context, cfg config.Config, reg *provider.Registry, st *sta
 	}
 
 	logf("agentsync daemon starting (rules=%s mode=%s engine=%s interval=%s allProjects=%v)",
-		dirLabel, mode, engine, interval, cfg.AllProjects)
+		effectiveRuleLabel(cfg), effectiveMode(cfg), effectiveEngine(cfg), interval, cfg.AllProjects)
 	runCycle("startup")
 	if opts.Once {
 		return nil
@@ -187,13 +207,44 @@ func Run(ctx context.Context, cfg config.Config, reg *provider.Registry, st *sta
 	} else {
 		defer watcher.Close()
 		addProviderWatches(watcher, reg, logf)
+		watchConfigDir(watcher, cfgPath, logf)
 	}
 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	reloadConfig := func(force bool) bool {
+		sig := fileSignature(cfgPath)
+		if !force && sig == cfgSig {
+			return false
+		}
+		newCfg, err := config.Load(cfgPath)
+		if err != nil {
+			logf("config reload failed (%s): %v (keeping previous config)", cfgPath, err)
+			return false
+		}
+		cfgSig = sig
+		cfg = newCfg
+		reg = provider.DefaultRegistry(cfg)
+		if newInterval := effectiveInterval(cfg); newInterval != interval {
+			interval = newInterval
+			ticker.Reset(interval)
+		}
+		if watcher != nil {
+			addProviderWatches(watcher, reg, nil)
+		}
+		logf("reloaded config %s (rules=%s allProjects=%v overrides=%d mode=%s)",
+			cfgPath, effectiveRuleLabel(cfg), cfg.AllProjects, len(cfg.Projects), effectiveMode(cfg))
+		return true
+	}
+
+	sighup := make(chan os.Signal, 1)
+	signal.Notify(sighup, syscall.SIGHUP)
+	defer signal.Stop(sighup)
+
 	var debounce *time.Timer
 	var debounceCh <-chan time.Time
+	pendingConfigReload := false
 	resetDebounce := func() {
 		if debounce == nil {
 			debounce = time.NewTimer(1500 * time.Millisecond)
@@ -216,18 +267,27 @@ func Run(ctx context.Context, cfg config.Config, reg *provider.Registry, st *sta
 		watchErrors = watcher.Errors
 	}
 
+	cleanCfgPath := filepath.Clean(cfgPath)
 	for {
 		select {
 		case <-ctx.Done():
 			logf("agentsync daemon stopping")
 			return nil
+		case <-sighup:
+			if reloadConfig(true) {
+				runCycle("config-reload")
+			}
 		case ev, ok := <-watchEvents:
 			if !ok {
 				watchEvents = nil
 				continue
 			}
-			// Ignore temporary files and WAL shm noise unless write/create.
 			base := filepath.Base(ev.Name)
+			if filepath.Clean(ev.Name) == cleanCfgPath || base == filepath.Base(cleanCfgPath) {
+				pendingConfigReload = true
+				resetDebounce()
+				continue
+			}
 			if strings.HasSuffix(base, ".tmp") || strings.HasSuffix(base, ".agentsync.tmp") || strings.HasSuffix(base, "-shm") {
 				continue
 			}
@@ -246,14 +306,43 @@ func Run(ctx context.Context, cfg config.Config, reg *provider.Registry, st *sta
 		case <-debounceCh:
 			debounceCh = nil
 			debounce = nil
-			runCycle("fs-change")
+			reason := "fs-change"
+			if pendingConfigReload {
+				pendingConfigReload = false
+				if reloadConfig(false) {
+					reason = "config-reload"
+				}
+			}
+			runCycle(reason)
 		case <-ticker.C:
+			if reloadConfig(false) {
+				runCycle("config-reload")
+				continue
+			}
 			if watcher != nil {
 				addProviderWatches(watcher, reg, nil)
 			}
 			runCycle("periodic")
 		}
 	}
+}
+
+func watchConfigDir(w *fsnotify.Watcher, cfgPath string, logf func(string, ...any)) {
+	dir := filepath.Dir(cfgPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return
+	}
+	if err := w.Add(dir); err == nil && logf != nil {
+		logf("watching config %s", cfgPath)
+	}
+}
+
+func fileSignature(path string) string {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%d:%d", fi.ModTime().UnixNano(), fi.Size())
 }
 
 func addProviderWatches(w *fsnotify.Watcher, reg *provider.Registry, logf func(string, ...any)) {
