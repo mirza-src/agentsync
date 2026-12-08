@@ -378,6 +378,7 @@ func buildClaudeToolUseResult(toolName string, input map[string]any, resultText 
 		fp := strArg("file_path")
 		oldStr := strArg("old_string")
 		newStr := strArg("new_string")
+		replaceAll, _ := input["replace_all"].(bool)
 		return map[string]any{
 			"filePath":        fp,
 			"oldString":       oldStr,
@@ -385,7 +386,7 @@ func buildClaudeToolUseResult(toolName string, input map[string]any, resultText 
 			"originalFile":    oldStr,
 			"structuredPatch": buildStructuredPatch(oldStr, newStr),
 			"userModified":    false,
-			"replaceAll":      false,
+			"replaceAll":      replaceAll,
 		}
 
 	case "Write":
@@ -398,6 +399,61 @@ func buildClaudeToolUseResult(toolName string, input map[string]any, resultText 
 			"originalFile":    nil,
 			"structuredPatch": []any{},
 			"userModified":    false,
+		}
+
+	case "Glob":
+		files := splitNonEmptyLines(strings.TrimSpace(resultText))
+		if files == nil {
+			files = []string{}
+		}
+		return map[string]any{
+			"filenames":  files,
+			"durationMs": 0,
+			"numFiles":   len(files),
+			"truncated":  false,
+		}
+
+	case "Grep":
+		content := strings.TrimSpace(resultText)
+		numLines := 0
+		if content != "" {
+			numLines = strings.Count(content, "\n") + 1
+		}
+		return map[string]any{
+			"mode":      "content",
+			"numFiles":  0,
+			"filenames": []string{},
+			"content":   content,
+			"numLines":  numLines,
+		}
+
+	case "WebSearch":
+		return map[string]any{
+			"query":           strArg("query"),
+			"results":         []any{},
+			"durationSeconds": 0,
+		}
+
+	case "WebFetch":
+		res := strings.TrimSpace(resultText)
+		return map[string]any{
+			"bytes":      len(res),
+			"code":       200,
+			"codeText":   "OK",
+			"result":     res,
+			"durationMs": 0,
+			"url":        strArg("url"),
+		}
+
+	case "Agent":
+		res := strings.TrimSpace(resultText)
+		return map[string]any{
+			"status":            "completed",
+			"prompt":            strArg("prompt"),
+			"content":           []map[string]any{{"type": "text", "text": res}},
+			"totalDurationMs":   0,
+			"totalTokens":       0,
+			"totalToolUseCount": 0,
 		}
 	}
 	return nil

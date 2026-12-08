@@ -64,6 +64,7 @@ var noiseTools = map[string]bool{
 	"exitplanmode":    true,
 	"skill":           true,
 	"toolsearch":      true,
+	"artifact":        true,
 	// OpenCode internal UI/planning tools
 	"todowrite_tool": true,
 	"question":       true,
@@ -123,6 +124,9 @@ func NormalizeToolCall(id, rawName string, rawArgs map[string]any) (ToolCall, bo
 		if s := firstStr(rawArgs, "new_string", "Replacement", "newString", "ReplacementContent"); s != "" {
 			in["new_string"] = truncateStr(s, 8000)
 		}
+		if b, ok := firstBool(rawArgs, "replace_all", "replaceAll"); ok && b {
+			in["replace_all"] = true
+		}
 
 	case "write_file", "write", "write_to_file":
 		canonical = "write"
@@ -159,6 +163,9 @@ func NormalizeToolCall(id, rawName string, rawArgs map[string]any) (ToolCall, bo
 		if s := firstStr(rawArgs, "path", "SearchPath"); s != "" {
 			in["path"] = s
 		}
+		if v, ok := firstInt(rawArgs, "limit", "head_limit"); ok && v > 0 {
+			in["limit"] = v
+		}
 
 	case "search_web", "websearch", "web_search":
 		canonical = "websearch"
@@ -171,6 +178,9 @@ func NormalizeToolCall(id, rawName string, rawArgs map[string]any) (ToolCall, bo
 		if s := firstStr(rawArgs, "url", "Url", "URL"); s != "" {
 			in["url"] = s
 		}
+		if s := firstStr(rawArgs, "prompt", "Prompt"); s != "" {
+			in["prompt"] = truncateStr(s, 1000)
+		}
 
 	case "invoke_subagent", "agent", "task":
 		canonical = "agent"
@@ -179,6 +189,9 @@ func NormalizeToolCall(id, rawName string, rawArgs map[string]any) (ToolCall, bo
 		}
 		if s := firstStr(rawArgs, "prompt", "Prompt"); s != "" {
 			in["prompt"] = truncateStr(s, 4000)
+		}
+		if s := firstStr(rawArgs, "subagent_type", "TypeName", "subagentType"); s != "" {
+			in["subagent_type"] = s
 		}
 
 	default:
@@ -296,6 +309,9 @@ func (tc ToolCall) ToClaude() (string, map[string]any) {
 		} else {
 			in["new_string"] = ""
 		}
+		if b, ok := firstBool(tc.Input, "replace_all"); ok && b {
+			in["replace_all"] = true
+		}
 		return "Edit", in
 	case "write":
 		if p := firstStr(tc.Input, "path"); p != "" {
@@ -332,6 +348,9 @@ func (tc ToolCall) ToClaude() (string, map[string]any) {
 		if p := firstStr(tc.Input, "path"); p != "" {
 			in["path"] = p
 		}
+		if v, ok := tc.Input["limit"]; ok {
+			in["head_limit"] = v
+		}
 		return "Grep", in
 	case "websearch":
 		if q := firstStr(tc.Input, "query"); q != "" {
@@ -342,6 +361,9 @@ func (tc ToolCall) ToClaude() (string, map[string]any) {
 		if u := firstStr(tc.Input, "url"); u != "" {
 			in["url"] = u
 		}
+		if p := firstStr(tc.Input, "prompt"); p != "" {
+			in["prompt"] = p
+		}
 		return "WebFetch", in
 	case "agent":
 		if d := firstStr(tc.Input, "description"); d != "" {
@@ -349,6 +371,9 @@ func (tc ToolCall) ToClaude() (string, map[string]any) {
 		}
 		if p := firstStr(tc.Input, "prompt"); p != "" {
 			in["prompt"] = p
+		}
+		if st := firstStr(tc.Input, "subagent_type"); st != "" {
+			in["subagent_type"] = st
 		}
 		return "Agent", in
 	default:
@@ -367,6 +392,12 @@ func (tc ToolCall) ToOpenCode() (string, map[string]any) {
 		if p := firstStr(tc.Input, "path"); p != "" {
 			in["path"] = p
 		}
+		if v, ok := tc.Input["offset"]; ok {
+			in["offset"] = v
+		}
+		if v, ok := tc.Input["limit"]; ok {
+			in["limit"] = v
+		}
 		return "read", in
 	case "edit":
 		if p := firstStr(tc.Input, "path"); p != "" {
@@ -377,6 +408,9 @@ func (tc ToolCall) ToOpenCode() (string, map[string]any) {
 		}
 		if s := firstStr(tc.Input, "new_string"); s != "" {
 			in["newString"] = s
+		}
+		if b, ok := firstBool(tc.Input, "replace_all"); ok && b {
+			in["replaceAll"] = true
 		}
 		return "edit", in
 	case "write":
@@ -394,7 +428,7 @@ func (tc ToolCall) ToOpenCode() (string, map[string]any) {
 		if d := firstStr(tc.Input, "description"); d != "" {
 			in["description"] = d
 		}
-		return "bash", in
+		return "shell", in
 	case "glob":
 		if p := firstStr(tc.Input, "pattern"); p != "" {
 			in["pattern"] = p
@@ -409,6 +443,9 @@ func (tc ToolCall) ToOpenCode() (string, map[string]any) {
 		}
 		if p := firstStr(tc.Input, "path"); p != "" {
 			in["path"] = p
+		}
+		if v, ok := tc.Input["limit"]; ok {
+			in["limit"] = v
 		}
 		return "grep", in
 	case "websearch":
@@ -462,6 +499,17 @@ func firstInt(m map[string]any, keys ...string) (int, bool) {
 		}
 	}
 	return 0, false
+}
+
+func firstBool(m map[string]any, keys ...string) (bool, bool) {
+	for _, k := range keys {
+		if v, ok := m[k]; ok {
+			if b, ok := v.(bool); ok {
+				return b, true
+			}
+		}
+	}
+	return false, false
 }
 
 func truncateStr(s string, max int) string {
