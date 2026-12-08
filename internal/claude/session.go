@@ -382,6 +382,7 @@ func buildClaudeToolUseResult(toolName string, input map[string]any, resultText 
 			"filePath":        fp,
 			"oldString":       oldStr,
 			"newString":       newStr,
+			"originalFile":    oldStr,
 			"structuredPatch": buildStructuredPatch(oldStr, newStr),
 			"userModified":    false,
 			"replaceAll":      false,
@@ -391,9 +392,12 @@ func buildClaudeToolUseResult(toolName string, input map[string]any, resultText 
 		fp := strArg("file_path")
 		content := strArg("content")
 		return map[string]any{
-			"type":     "create",
-			"filePath": fp,
-			"content":  content,
+			"type":            "create",
+			"filePath":        fp,
+			"content":         content,
+			"originalFile":    nil,
+			"structuredPatch": []any{},
+			"userModified":    false,
 		}
 	}
 	return nil
